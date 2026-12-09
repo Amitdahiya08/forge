@@ -1,0 +1,4 @@
+description: The reconciler never looks at its own PENDING payments, so a payment whose charge never happened stays PAYING forever.
+stage: reconciliation
+expect: fail
+message_includes: "the hold should leave PAYING"

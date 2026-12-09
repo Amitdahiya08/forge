@@ -1,0 +1,4 @@
+description: Booking an unknown slot is not checked; reading its capacity throws, so the client gets a 500 instead of 404.
+stage: naive-booking
+expect: fail
+message_includes: "should return 404. Expected 404 Not Found; got 500 Internal Server Error."

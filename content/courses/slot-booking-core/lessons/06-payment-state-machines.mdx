@@ -1,0 +1,203 @@
+---
+title: "Payments as a state machine: when the provider does not answer"
+summary: Explicit payment states, "unknown" as a real outcome, provider idempotency keys, and webhooks that arrive twice or before the response.
+minutes: 14
+interview_signal: payment-system
+---
+
+## Why it matters
+
+A ride ends and your service charges the rider 18.50 through a payment provider. The call times out after ten seconds. The code treats the timeout as a failure and charges again with a fresh request, and the rider sees two charges: the first one had gone through, its response just never arrived. Or the code treats the timeout as success, and the rider rides free whenever the provider is slow. Both bugs come from the same assumption: that every call to the provider ends in "yes" or "no".
+
+## The idea
+
+A payment is a record that moves through a fixed set of **states**, and every change is a **transition** you allow explicitly. For a single charge:
+
+- **CREATED**: the payment row exists, nothing has been sent.
+- **PENDING**: you are about to call the provider. Write this state *before* the call, so a crash mid-call leaves evidence.
+- **SUCCEEDED** and **FAILED**: the provider told you the outcome. Both are terminal. A refund is a new record, not a step back.
+- **UNKNOWN**: you asked and got no answer you can trust.
+
+```mermaid
+stateDiagram-v2
+    [*] --> CREATED
+    CREATED --> PENDING : charge request sent
+    PENDING --> SUCCEEDED : success response or webhook
+    PENDING --> FAILED : decline response or webhook
+    PENDING --> UNKNOWN : timeout or dropped connection
+    UNKNOWN --> SUCCEEDED : provider query or webhook
+    UNKNOWN --> FAILED : provider query or webhook
+    SUCCEEDED --> [*]
+    FAILED --> [*]
+```
+
+**UNKNOWN is a first-class state.** A timeout, a reset connection or a gateway error tells you nothing about whether money moved. Stripe's documentation says this directly: after a network error you might not know whether the request was received or executed, and the outcome of a `500` is indeterminate. Unless the provider documents that a particular error means nothing happened, record UNKNOWN and resolve it later. Folding it into FAILED invites a second charge. Folding it into SUCCEEDED gives away rides.
+
+**Provider idempotency keys stop retries from charging twice.** Generate one key per charge, store it on the payment row in the same insert that creates it, and send it on every attempt. If the first attempt went through, the retry returns the original charge instead of creating another. Stripe's guidance is to retry with the same key and parameters within 24 hours, and not to switch to a new key until you have established what happened to the original, because a new key can start a second operation. The key must be stored before the first call. A key generated in memory dies with the process that held it.
+
+**Webhooks are at-least-once and unordered.** The provider also tells you about outcomes by calling your webhook endpoint, and retries until you acknowledge. Stripe documents that an endpoint may receive the same event more than once, that events may arrive in any order, and recommends recording processed event ids. A webhook can also arrive before the HTTP response to the call that caused it. So you need two defences:
+
+1. **Dedupe by event id**: insert the id into a table with a primary key, `on conflict do nothing`, and skip events that return no row.
+2. **Conditional transitions**: every writer moves the payment only from the states it expects, `update ... set status = 'SUCCEEDED' where id = ? and status in ('PENDING', 'UNKNOWN')`. A row count of 0 means another path already decided, so you read the row and move on. Under Read Committed, an update that waited on another transaction re-checks its `WHERE` clause against the newly committed row, so this works even when two writers collide.
+
+The response handler, the webhook handler, the timeout handler and the reconciler all write this way, so their arrival order stops mattering.
+
+**Resolving unknowns.** A reconciler job picks UNKNOWN rows older than a minute and asks the provider what happened, either by looking the charge up by your own reference (put the payment id in the charge's metadata) or by repeating the charge with the same idempotency key. It applies the answer as a conditional transition. Alert on the number of rows that stay UNKNOWN.
+
+The allowed transitions belong in one place, not scattered across handlers.
+
+<Java>
+
+```java
+enum PaymentStatus {
+    CREATED, PENDING, UNKNOWN, SUCCEEDED, FAILED;
+
+    Set<PaymentStatus> allowedFrom() {
+        return switch (this) {
+            case PENDING -> Set.of(CREATED);
+            case UNKNOWN -> Set.of(PENDING);
+            case SUCCEEDED, FAILED -> Set.of(PENDING, UNKNOWN);
+            case CREATED -> Set.of();
+        };
+    }
+}
+```
+
+The repository turns `allowedFrom()` into the `status in (...)` clause, and treats a row count of 0 as "already decided".
+
+</Java>
+
+<Python>
+
+```python
+class PaymentStatus(StrEnum):
+    CREATED = "CREATED"
+    PENDING = "PENDING"
+    UNKNOWN = "UNKNOWN"
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"
+
+ALLOWED_FROM = {
+    PaymentStatus.CREATED: set(),
+    PaymentStatus.PENDING: {PaymentStatus.CREATED},
+    PaymentStatus.UNKNOWN: {PaymentStatus.PENDING},
+    PaymentStatus.SUCCEEDED: {PaymentStatus.PENDING, PaymentStatus.UNKNOWN},
+    PaymentStatus.FAILED: {PaymentStatus.PENDING, PaymentStatus.UNKNOWN},
+}
+
+def transition(payment_id, to):
+    # 1: moved; 0: another path already decided
+    return (Payment.objects
+            .filter(pk=payment_id, status__in=ALLOWED_FROM[to])
+            .update(status=to))
+```
+
+`status__in` becomes the `status in (...)` clause, and `update()` returns the number of rows matched, so 0 means "already decided".
+
+</Python>
+
+## Worked example
+
+A ride payment in Postgres 18.7, starting in PENDING with idempotency key `ride-9001-charge-1`:
+
+```sql
+create table ride_payments (
+  id                 bigint primary key,
+  ride_id            bigint not null,
+  amount_cents       int not null,
+  status             text not null
+    check (status in ('CREATED','PENDING','UNKNOWN','SUCCEEDED','FAILED')),
+  provider_key       text not null unique,
+  provider_charge_id text unique
+);
+create table provider_events (
+  event_id    text primary key,
+  received_at timestamptz not null default now()
+);
+insert into ride_payments (id, ride_id, amount_cents, status, provider_key)
+values (1, 9001, 1850, 'PENDING', 'ride-9001-charge-1');
+```
+
+The HTTP call times out, a webhook reports success, the webhook is delivered again, and a reconciler working from stale data tries to mark the payment failed:
+
+```text
+update ride_payments set status = 'UNKNOWN' where id = 1 and status = 'PENDING';
+UPDATE 1
+begin;
+insert into provider_events (event_id) values ('evt_A1') on conflict do nothing returning event_id;
+ event_id
+----------
+ evt_A1
+INSERT 0 1
+update ride_payments set status = 'SUCCEEDED', provider_charge_id = 'ch_77'
+ where id = 1 and status in ('PENDING', 'UNKNOWN');
+UPDATE 1
+commit;
+insert into provider_events (event_id) values ('evt_A1') on conflict do nothing returning event_id;
+ event_id
+----------
+(0 rows)
+INSERT 0 0
+update ride_payments set status = 'FAILED' where id = 1 and status = 'UNKNOWN';
+UPDATE 0
+```
+
+The duplicate delivery returned no row and was skipped. The stale reconciler's update matched nothing. The payment ends SUCCEEDED with charge `ch_77`.
+
+Now the race. The webhook handler (A) marks the payment SUCCEEDED and its transaction stays open for a second. The timeout handler (B) fires 0.3 s later:
+
+```mermaid
+sequenceDiagram
+    participant A as Webhook handler
+    participant DB as Postgres
+    participant B as Timeout handler
+    A->>DB: begin, set SUCCEEDED where PENDING or UNKNOWN
+    DB-->>A: UPDATE 1 (row locked by A)
+    B->>DB: set UNKNOWN where id = 1
+    Note over B,DB: B waits for A's row lock
+    A->>DB: commit
+    DB-->>B: UPDATE 1, status back to UNKNOWN
+```
+
+With the unconditional update, B waited 0.67 s, then overwrote A's result:
+
+```text
+update ride_payments set status = 'UNKNOWN' where id = 1;
+UPDATE 1
+Time: 670.514 ms
+ id | status  | provider_charge_id
+----+---------+--------------------
+  1 | UNKNOWN | ch_77
+```
+
+The charge exists, and the payment says nobody knows. With the conditional version, B waited just as long, re-checked `status = 'PENDING'` against the committed row, and changed nothing:
+
+```text
+update ride_payments set status = 'UNKNOWN' where id = 1 and status = 'PENDING';
+UPDATE 0
+Time: 678.504 ms
+ id |  status   | provider_charge_id
+----+-----------+--------------------
+  1 | SUCCEEDED | ch_77
+```
+
+## How it fails in production
+
+**Timeouts treated as declines.** The service marks the payment FAILED and the user taps "retry", which starts a new charge with a new key. You see riders with two provider charges seconds apart under different idempotency keys, followed by disputes. The fix is UNKNOWN plus the original key, never a fresh key for an unresolved charge.
+
+**Status regressions.** Some writer updates by id alone, so a late timeout or a stale reconciler moves a payment backwards. You see the provider's settlement report disagree with your table: charges captured for payments marked UNKNOWN or FAILED, and support tickets from riders charged for "unpaid" rides.
+
+**Unknowns that never resolve.** There is no reconciler, or it runs once and gives up. The count of UNKNOWN rows older than an hour climbs during every provider incident and never falls. Webhooks may have rescued some of them, but only if the handler accepts the UNKNOWN state as a starting point.
+
+## What interviewers probe
+
+- The provider call times out. What state do you record, and what exactly happens next?
+- How do you guarantee a retry never charges the customer twice? Where is the idempotency key generated and stored?
+- A webhook arrives before the HTTP response, or arrives twice. Walk through both.
+- Why is `where status = 'PENDING'` on the update necessary if you already dedupe webhook event ids?
+
+## Sources
+
+- Stripe documentation, [Low-level error handling](https://docs.stripe.com/error-low-level): network errors and `500` responses as indeterminate, retrying with the same idempotency key within 24 hours, and reconciling before using a new key.
+- Stripe documentation, [Webhooks](https://docs.stripe.com/webhooks): duplicate deliveries, no ordering guarantee, and tracking processed event ids.
+- PostgreSQL 18 documentation, [13.2 Transaction Isolation](https://www.postgresql.org/docs/18/transaction-iso.html): how an `UPDATE` that waited on another transaction re-evaluates its `WHERE` clause under Read Committed.

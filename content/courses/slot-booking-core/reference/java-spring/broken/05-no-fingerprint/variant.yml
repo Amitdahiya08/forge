@@ -1,0 +1,4 @@
+description: A reused key replays the original booking even when the new request is for a different user, instead of refusing it.
+stage: idempotent-booking
+expect: fail
+message_includes: "Reusing an Idempotency-Key for a different userId should be refused with 422."

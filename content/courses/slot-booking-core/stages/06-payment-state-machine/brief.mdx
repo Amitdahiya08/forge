@@ -1,0 +1,67 @@
+## Scenario
+
+Holds now need to be paid for. Slot's payment provider is like every real one: usually fast, sometimes slow, occasionally down, and now and then it takes the money and the connection drops before it tells you. It reports outcomes twice, by HTTP response and by webhook, and the webhook can arrive first or more than once. Finance has one rule: a customer is charged at most once for a seat, and every charge ends with that customer's booking.
+
+## Contract
+
+Everything from the previous stages still holds, plus the endpoints below. Forge runs a mock payment provider for every test run at the URL in **`PAYMENT_PROVIDER_URL`**.
+
+**Your service**
+
+`GET /holds/{id}` returns `200` with the hold: `id`, `slotId`, `userId`, `expiresAt`, `status`, and `bookingId` once confirmed. `status` is one of `HELD`, `PAYING`, `CONFIRMED`, `EXPIRED`. Unknown hold: `404`.
+
+`POST /holds/{id}/payments` with `{ "amountCents": 2500 }` starts paying for a hold.
+
+| Case | Response |
+|---|---|
+| Hold is `HELD` | `202`, body is the payment (below); the hold becomes `PAYING` |
+| Hold is `PAYING` or `CONFIRMED` | `409` |
+| Hold is `EXPIRED` | `410` |
+| No such hold | `404` |
+| `amountCents` missing or less than 1 | `400` |
+
+`GET /payments/{id}` returns `200` with the payment: `id`, `holdId`, `status` (`PENDING`, `SUCCEEDED` or `FAILED`), and `bookingId` once `SUCCEEDED`.
+
+`POST /webhooks/payments` receives the provider's webhook (below) and must answer `2xx`, including for duplicates and references you do not recognise.
+
+**Outcomes**
+
+- Charge succeeded: the payment becomes `SUCCEEDED`, the hold `CONFIRMED`, and exactly one booking is made for the hold's user (listed by `GET /slots/{id}/bookings`).
+- Charge declined, or no charge was made: the payment becomes `FAILED`, no booking is made, and the hold goes back to `HELD` (or `EXPIRED`, if its `expiresAt` has passed). A new payment may then be started.
+- Every payment leaves `PENDING` within **10 seconds**, whatever the provider does.
+- While a hold is `PAYING` it keeps its seat, even past its `expiresAt`, and `POST /holds/{id}/confirm` answers `409`.
+- At most one provider charge succeeds per payment.
+
+**The provider** (at `PAYMENT_PROVIDER_URL`)
+
+`POST /charges` with `{ "amountCents": 2500, "reference": "<your payment id>" }` and an **`Idempotency-Key`** header charges the customer and returns `201` with `{ "id", "reference", "amountCents", "status": "succeeded" | "declined" }`. A repeated request with the same `Idempotency-Key` returns the original charge instead of charging again. The provider may:
+
+- answer `503`: no charge was made;
+- take up to 3 seconds to answer;
+- make the charge and then close the connection without answering;
+- send its webhook before its HTTP response, and send it twice.
+
+`GET /charges?reference=<reference>` returns `200` with the charges for a reference (an empty array if none). After each charge, the provider calls `POST {your service}/webhooks/payments` with `{ "chargeId", "reference", "status" }`, retrying on non-`2xx`.
+
+## Not specified
+
+- Whether you call the provider inside the request or in the background.
+- How you resolve a charge whose outcome you never heard (webhook, lookup, retry with the same key, or a mix).
+- Your table layout for payments.
+
+## Done when
+
+The test runs **3 times**, and every run must pass:
+
+- A normal payment ends `SUCCEEDED` with a booking; the hold is `CONFIRMED`; a second payment or a confirm answers `409`; the provider holds one succeeded charge for it.
+- A declined payment ends `FAILED`, takes no seat away from the hold, and a new payment then succeeds.
+- When the provider answers `503`, drops the connection after charging, or is slow, each payment ends consistent with the provider: `SUCCEEDED` with exactly one succeeded charge, or `FAILED` with none.
+- A webhook delivered first and twice still produces exactly one booking.
+- Five simultaneous payment requests for one hold: one `202`, the rest `409`, one charge.
+- A hold that expires while `PAYING` is still confirmed when its payment succeeds; a hold that expired before paying answers `410`.
+
+## Think about
+
+- After a timeout, you do not know whether the customer was charged. Which state represents that, and what gets you out of it?
+- The webhook says "succeeded" and the HTTP response says "succeeded" a moment later. What stops you from booking twice?
+- What should the `Idempotency-Key` you send the provider be tied to, so that a retry can never become a second charge?

@@ -1,0 +1,25 @@
+questions:
+  - question: >-
+      Compare a fixed window, a sliding window (log or counter) and a token bucket. Which would you choose
+      for "a burst of 10, then 2 per second", and what does each cost?
+    rubric:
+      - A fixed window is one counter per caller per window and cheap, but allows up to twice the limit across a window boundary
+      - A sliding window log is exact but stores one entry per request, so memory grows with the limit
+      - A sliding window counter weights the previous window's count, using two counters, and is an approximation
+      - A token bucket stores a token count and a timestamp, refills at a rate up to a capacity, and directly expresses a burst followed by a steady rate
+      - The token bucket also gives the time until the next token, which becomes Retry-After
+    misconception: >-
+      "A token bucket needs a background job to add tokens": the refill is computed lazily from the
+      elapsed time on each request.
+  - question: >-
+      Your limiter reads a counter from Redis, compares it with the limit and then increments it. Show
+      how it fails under concurrency, and give two ways to make it correct.
+    rubric:
+      - Concurrent requests all read the same value before any increments, so all pass the check and the limit is exceeded
+      - INCR first and compare the returned value, so each request gets a distinct count
+      - The expiry must be set once and survive a crash between commands, using EXPIRE NX inside MULTI/EXEC or a script
+      - Logic that reads, computes and writes (token bucket, sliding log) belongs in a Lua script, which Redis runs atomically
+      - A refused request answers 429 with Retry-After and does not consume allowance
+    misconception: >-
+      "Redis is single-threaded, so my limiter is safe": each command is atomic, but a sequence of
+      commands from one client can interleave with another client's commands.

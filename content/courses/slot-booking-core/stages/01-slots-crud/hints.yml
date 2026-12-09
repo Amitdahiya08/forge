@@ -1,0 +1,31 @@
+direction: >-
+  Look at what happens for each invalid request in the "Done when" list: does it reach your database
+  before anything checks it? And for startsAt, check which Java type you parse into and whether it keeps
+  the offset.
+approach: >-
+  Validate the request in your controller (or a small validator) and turn each problem into a 400
+  before touching the database; keep the database CHECK and NOT NULL constraints as a second line of
+  defence, not the first. Store startsAt as an instant (timestamptz in Postgres, Instant or
+  OffsetDateTime in Java) so offsets survive the round trip. Create the schema at start-up, for example
+  with Spring's schema.sql and spring.sql.init.mode=always, or a migration tool.
+pseudocode: |-
+  on start-up: create table slots if it does not exist (id, experience name, starts-at as timestamptz, capacity, with constraints)
+  POST /slots:
+    if name is missing or blank, or capacity is missing or < 1, or starts-at does not parse as an offset date-time: respond 400
+    insert the row, read back the generated id, respond 201 with the slot
+  GET /slots/{id}: select by id; none found -> 404, else 200
+  GET /slots?experienceName=: select where name matches, ordered by starts-at; respond 200 with the list
+
+tracks:
+  python-django:
+    direction: >-
+      Look at what happens for each invalid request in the "Done when" list: does it reach your database
+      before anything checks it? And for startsAt, check what your parsing gives you: an aware datetime
+      that keeps the offset, or a naive one whose tzinfo is None.
+    approach: >-
+      Validate the request in your view (or a small validation function) and turn each problem into a 400
+      before touching the database; keep the database CHECK and NOT NULL constraints as a second line of
+      defence, not the first. Store startsAt as an instant (timestamptz in Postgres; a DateTimeField with
+      USE_TZ = True gives you aware datetimes) so offsets survive the round trip. Parse with
+      datetime.fromisoformat and reject a result with no tzinfo. Create the schema at start-up, for
+      example by running manage.py migrate before the server starts, or with plain SQL.

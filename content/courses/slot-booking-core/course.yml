@@ -1,0 +1,95 @@
+slug: slot-booking-core
+name: Booking core under contention
+order: 1
+estimated_weeks: 8
+checklist_items: [2, 3, 8, 9, 13, 14, 26, 30, 33]
+# Passed to your service in every run (see the holds-with-expiry brief).
+service_env:
+  HOLD_TTL_SECONDS: "2"
+# Languages this course can be done in (D-021). Each has starter/<id>/ and
+# reference/<id>/. The stage tests are black-box HTTP and SQL, shared by all.
+tracks:
+  - id: java-spring
+    name: Java 25 + Spring Boot 4.2
+    language: java
+    toolchain: JDK 25 (brew install openjdk@25)
+  - id: python-django
+    name: Python 3.13 + Django
+    language: python
+    toolchain: uv (brew install uv), which installs Python 3.13 for you
+stages:
+  - slug: slots-crud
+    name: Model a slot
+    lesson: schema-and-constraints
+    topics: [schema-design, api-design]
+    difficulty: easy
+    repeat: 1
+    timeout_s: 60
+  - slug: naive-booking
+    name: Book a seat (and oversell it)
+    lesson: transactions-and-isolation
+    topics: [transactions, isolation-levels]
+    difficulty: easy
+    repeat: 1
+    timeout_s: 60
+  - slug: no-oversell
+    name: Never oversell
+    lesson: row-locks-vs-optimistic
+    topics: [row-locks, optimistic-concurrency, transactions]
+    difficulty: medium
+    repeat: 5
+    timeout_s: 60
+  - slug: holds-with-expiry
+    name: Hold a seat while the customer pays
+    lesson: reservation-holds
+    topics: [reservation-holds, expiry, row-locks]
+    difficulty: medium
+    repeat: 5
+    timeout_s: 90
+  - slug: idempotent-booking
+    name: Make booking safe to retry
+    lesson: idempotency-keys
+    topics: [idempotency-keys, retries]
+    difficulty: medium
+    repeat: 5
+    timeout_s: 60
+  - slug: payment-state-machine
+    name: Take payment through a flaky provider
+    lesson: payment-state-machines
+    topics: [payment-state-machine, webhooks, idempotency-keys]
+    difficulty: hard
+    repeat: 3
+    timeout_s: 180
+  - slug: cached-availability
+    name: Serve availability from a cache
+    lesson: caching-and-stampedes
+    topics: [redis-caching, stampede-protection]
+    difficulty: medium
+    repeat: 3
+    timeout_s: 90
+  - slug: hold-rate-limit
+    name: Stop bots hoarding seats
+    lesson: rate-limiting
+    topics: [rate-limiting, redis]
+    difficulty: medium
+    repeat: 3
+    timeout_s: 120
+  - slug: pool-and-timeouts
+    name: Fail fast when the database hangs
+    lesson: pools-and-timeouts
+    topics: [connection-pooling, timeouts]
+    difficulty: medium
+    repeat: 1
+    timeout_s: 120
+  - slug: reconciliation
+    name: Repair what crashes leave behind
+    lesson: reconciliation-jobs
+    topics: [reconciliation, payment-state-machine]
+    difficulty: hard
+    repeat: 2
+    timeout_s: 180
+gauntlets:
+  - slug: flash-sale
+    unlock_after: reconciliation
+  - slug: payment-chaos
+    unlock_after: reconciliation

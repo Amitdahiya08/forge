@@ -1,0 +1,21 @@
+questions:
+  - question: >-
+      Explain how your service decides whether a seat is free once holds exist, and why expiry must be
+      part of that decision rather than only of a cleanup job.
+    rubric:
+      - Seats taken = confirmed bookings + holds that are unconfirmed and not yet expired, evaluated at decision time
+      - A cleanup job that runs periodically leaves expired holds counted until it runs, showing "sold out" with free seats
+      - Booking, holding and confirming all apply the same definition under the same per-slot protection
+      - The job, if any, only removes old rows; correctness does not depend on its schedule
+    misconception: >-
+      "Delete expired holds every minute and it's fine": seats stay blocked up to a minute after expiry.
+  - question: >-
+      A hold expires at the same moment its owner confirms it and another customer books the seat.
+      Walk through how your design picks exactly one winner.
+    rubric:
+      - Names the shared thing both operations serialise on (for example the slot row lock, or a serializable transaction)
+      - Whichever runs first commits; the second re-reads under that protection and sees the result
+      - If confirm runs second after expiry it returns 410; if booking runs second it sees the seat taken and returns 409
+      - Without shared serialisation, both can succeed and the slot oversells by one
+    misconception: >-
+      "Checking expiresAt in confirm is enough": the check and the competing booking can still interleave.

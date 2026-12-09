@@ -1,0 +1,81 @@
+cards:
+  - slug: check-then-incr-race
+    track: java-spring
+    type: spot_bug
+    front: |-
+      ```java
+      String n = redis.opsForValue().get(key);
+      if (n != null && Integer.parseInt(n) >= 5) {
+          return tooManyRequests();
+      }
+      redis.opsForValue().increment(key);
+      redis.expire(key, Duration.ofMinutes(1));
+      return proceed();
+      ```
+      Name two bugs that show up under real traffic.
+    back: >-
+      The read and the increment are separate, so 20 concurrent requests can all read 4 or less and all
+      pass. And `expire` runs on every request, so a steady caller's window never ends. INCR first and
+      compare the result, with the expiry set only once (EXPIRE NX, MULTI/EXEC or a script).
+
+      Why: the decision must depend on the result of one atomic step.
+  - slug: check-then-incr-race-django
+    track: python-django
+    type: spot_bug
+    front: |-
+      ```python
+      n = r.get(key)
+      if n is not None and int(n) >= 5:
+          return too_many_requests()
+      r.incr(key)
+      r.expire(key, 60)
+      return proceed()
+      ```
+      Name two bugs that show up under real traffic.
+    back: >-
+      The read and the increment are separate, so 20 concurrent requests can all read 4 or less and all
+      pass. And `expire` runs on every request, so a steady caller's window never ends. INCR first and
+      compare the result, with the expiry set only once (EXPIRE NX, MULTI/EXEC or a script).
+
+      Why: the decision must depend on the result of one atomic step.
+  - slug: fixed-window-boundary
+    type: what_breaks
+    front: >-
+      A fixed-window limiter allows 5 login attempts per calendar minute. What is the most attempts one
+      client can make within a single second, and how?
+    back: >-
+      10: five at 12:00:59 and five at 12:01:00, because the counter resets at the boundary. A sliding
+      window counter or a token bucket smooths this.
+
+      Why: a fixed window limits per window, not per any 60-second span.
+  - slug: token-bucket-retry-after
+    type: read_output
+    front: >-
+      A token-bucket script returns `{allowed, tokens_left, retry_ms}`. A request gets
+      `1) (integer) 0  2) (integer) 0  3) (integer) 1450`. What do you send back?
+    back: >-
+      `429 Too Many Requests` with `Retry-After: 2`: the next token arrives in 1.45 s, and Retry-After
+      takes whole seconds, so round up. The refused request must not consume a token.
+
+      Why: rounding down would invite a retry that is refused again.
+  - slug: multi-cannot-decide
+    type: short
+    front: >-
+      A colleague wants to implement a token bucket with MULTI/EXEC instead of a Lua script: HMGET the
+      state, compute the new token count, HSET it. Why does that not work?
+    back: >-
+      Commands inside MULTI are queued and only run at EXEC, so the HMGET result is not available to
+      compute the HSET. Reading before MULTI reopens the race. A Lua script reads, decides and writes
+      atomically.
+
+      Why: MULTI/EXEC groups commands, it does not let one depend on another's result.
+  - slug: per-instance-limit
+    type: what_breaks
+    front: >-
+      Each of your 4 instances keeps an in-memory token bucket per user, capacity 5. A load balancer
+      spreads one user's requests evenly. How large a burst can that user place?
+    back: >-
+      Up to 20, four buckets of 5, and the effective limit changes whenever the fleet scales. A shared
+      bucket in Redis enforces one limit across instances.
+
+      Why: per-instance state means per-instance limits.

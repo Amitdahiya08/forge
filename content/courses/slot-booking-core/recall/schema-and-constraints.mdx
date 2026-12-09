@@ -1,0 +1,33 @@
+---
+gist: The schema states what must be true of every row, the API turns broken rules into a polite 400, and indexes are shaped by the query you run most.
+---
+
+## Remember
+
+- `CHECK (seats > 0)` states a rule about one row. Postgres enforces it on every insert and update, whoever writes: a script, a migration, a second service.
+- State each rule twice: validate in the API and answer `400`; keep the constraint as the last line of defence. An unmapped constraint violation becomes a `500`, which says "our fault, retry later".
+- `timestamptz` stores an instant (converted to UTC; the original offset is not kept). `timestamp` stores a wall-clock reading and ignores any offset. Store start times as `timestamptz`.
+- A B-tree on `(a, b)` is sorted by `a`, then `b` within each `a`. It serves `WHERE a = ?` and can return rows already in `b` order.
+- With `ORDER BY ... LIMIT n`, Postgres walks the index in order and stops after `n` rows. Without a limit it may still choose a bitmap scan plus a sort.
+- Failed inserts use up sequence values, so ids have gaps. Never treat them as a count.
+
+<Java>
+
+- Map `timestamptz` to `Instant` or `OffsetDateTime`. `LocalDateTime` loses the zone, as `timestamp` does.
+
+</Java>
+
+## Interview focus
+
+<Interview>
+- Why constraints when the API validates: the database is the one place every writer passes through. A violation that reaches it is a bug in your validation.
+- Index on `(experience_name, starts_at)`: helps a filter by name, and by name plus time range. It does not help a time range alone, because that is not the leading column.
+- The planner may ignore a new index when many matching rows are spread over many pages, because a bitmap scan plus a sort is cheaper.
+</Interview>
+
+## Traps
+
+- No `ORDER BY` on a list query: insertion order in every manual test, but only `ORDER BY` guarantees order.
+- Zone-less times work until a container runs in UTC or daylight saving starts, then shift by hours. The fix is a data migration that guesses the zone.
+- Constraint errors reaching the client: a burst of 500s from one client's bug pages you.
+- Fast with 50 rows, slow with 5 million: `EXPLAIN` shows `Seq Scan` with a large `Rows Removed by Filter`.

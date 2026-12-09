@@ -1,0 +1,119 @@
+---
+title: "Leases: holding something for a limited time"
+summary: Time-limited claims, how they expire, which clock decides, and what an expired holder can still break.
+minutes: 13
+---
+
+## Why it matters
+
+Any resource that someone needs for longer than one request has the same problem: a seat during checkout, a job claimed by a worker, a username during sign-up. If the claim lasts forever, an abandoned checkout or a crashed worker keeps the resource until someone notices. If there is no claim at all, two people get the resource at once. A **lease**, a claim that expires on its own, gives you both safety and liveness. It also brings in time, and time adds its own failure modes.
+
+## The idea
+
+A lease is a record that says "*holder* owns *resource* until *instant*". Three rules make it work:
+
+1. **Granting** a lease is a write that must not race with another grant. It needs the same protection as any other "check, then write" (the last lesson).
+2. **A lease is valid only while `now < expires_at`.** Every decision that depends on the lease (is the resource free, may the holder finish) must evaluate that condition **at decision time**.
+3. **The holder must prove it still holds the lease when it acts**, because it may be slow enough that the lease ran out without its knowing.
+
+**Lazy versus active expiry.** You can treat an expired lease as gone the moment its time passes (lazy: every query includes `expires_at > now`). Or you can run a job that deletes or marks expired leases (active). Lazy expiry is exact and needs no moving parts. Active expiry keeps tables small, and suits work that must *happen* on expiry, such as sending a "your hold lapsed" email. Production systems usually combine them: correctness from the lazy check, housekeeping from the job. If correctness depends on the job, a resource stays blocked for up to one job interval after its lease ends, longer if the job falls behind.
+
+**Which clock.** An expiry compares two times: the instant written into the lease, and "now" when you check it. They should come from the same clock. If application servers write `expires_at` from their own clocks and the database compares against its own, clock skew between machines becomes a correctness bug. In Postgres there is a second trap: `now()` and `CURRENT_TIMESTAMP` return the **start time of the current transaction**, not the current time. In a long transaction, `now()` stands still. `clock_timestamp()` returns the actual current time.
+
+**Renewal.** Some holders need more time than one lease gives them: a long video transcode, say, or a customer still typing their card details. Rather than granting one very long lease, which blocks the resource for a long time after a crash, the holder renews: it extends `expires_at` while it is still alive, with the same fenced write described next. A short lease with renewal recovers quickly from a crash; a long lease without renewal is simpler but recovers slowly. A checkout usually needs no renewal at all, because the product decides how long a customer may take.
+
+**Fencing.** A holder pauses for a long garbage collection, a slow network call or a laptop lid closing. Its lease expires. Someone else is granted the resource. Then the first holder wakes up and acts as though it still holds the lease. The defence is to make its final write conditional on still holding a valid lease (`where leased_by = me and lease_expires_at > now`) and to check the row count. A write from an expired holder then changes nothing.
+
+## Worked example
+
+A job queue where workers lease jobs for a short time, so a crashed worker's job is picked up by another. Run on Postgres 18.7, with a 2-second lease to make expiry visible.
+
+```sql
+create table jobs (
+  id               bigserial primary key,
+  payload          text not null,
+  leased_by        text,
+  lease_expires_at timestamptz,
+  done_at          timestamptz
+);
+```
+
+Worker `w1` leases the oldest available job. `FOR UPDATE SKIP LOCKED` makes concurrent workers skip rows another worker is in the middle of claiming, rather than queueing behind them:
+
+```text
+update jobs set leased_by = 'w1', lease_expires_at = clock_timestamp() + interval '2 seconds'
+where id = (select id from jobs
+            where done_at is null and (lease_expires_at is null or lease_expires_at <= clock_timestamp())
+            order by id limit 1 for update skip locked)
+returning id, leased_by;
+ id | leased_by
+----+-----------
+  1 | w1
+```
+
+`w1` stalls for 2.5 seconds. Worker `w2` runs the same claim and gets job 1, because the lazy check treats the expired lease as free:
+
+```text
+ id | leased_by
+----+-----------
+  1 | w2
+```
+
+`w1` wakes up and tries to mark the job done. Its write is fenced by its own lease, so it changes nothing. `w2`'s write succeeds:
+
+```text
+update jobs set done_at = clock_timestamp()
+where id = 1 and leased_by = 'w1' and lease_expires_at > clock_timestamp();
+UPDATE 0
+
+update jobs set done_at = clock_timestamp()
+where id = 1 and leased_by = 'w2' and lease_expires_at > clock_timestamp();
+UPDATE 1
+```
+
+Without the fence, `w1`'s write would have succeeded too, and the job's side effects (here, a receipt email) could happen twice. `UPDATE 0` tells `w1` to abandon its result.
+
+Why the example uses `clock_timestamp()` rather than `now()`: inside one transaction, a second apart:
+
+```text
+begin;
+select now() as now, clock_timestamp() as clock;
+ 2026-11-25 10:07:11.416939+00 | 2026-11-25 10:07:11.417159+00
+select pg_sleep(1);
+select now() as now, clock_timestamp() as clock;
+ 2026-11-25 10:07:11.416939+00 | 2026-11-25 10:07:12.421268+00
+commit;
+```
+
+`now()` did not move. An expiry check written with `now()` inside a transaction that has waited on a lock compares against a time that is already in the past.
+
+The lifecycle of one lease:
+
+```mermaid
+stateDiagram-v2
+    [*] --> Available
+    Available --> Leased: claim (protected write)
+    Leased --> Done: holder finishes before expiry (fenced write)
+    Leased --> Available: expires_at passes (lazy check)
+    Done --> [*]
+```
+
+## How it fails in production
+
+**Resources blocked after expiry.** Correctness depends on a cleanup job that runs every minute, or that stopped running after a deploy. You see "sold out" or "no workers available" while the underlying records show expired leases, and the problem clears in steps that line up with the job schedule. Check expiry at decision time; let the job only tidy up.
+
+**Double processing by a zombie holder.** A worker that lost its lease finishes anyway. You see duplicate side effects (two emails, two charges) clustered around GC pauses, deploys or network blips, with two holders recorded in the logs for one resource. Fence the final write and check its row count.
+
+**Expiry races.** At the instant a lease expires, its holder confirms while someone else claims the freed resource. If the two decisions are made from independent snapshots, both succeed. You see a rare "two owners" or oversell that never reproduces in tests, because it needs millisecond timing. Make both operations serialise on the same row, so the second sees the first's result.
+
+## What interviewers probe
+
+- Lazy expiry or a background sweeper: what does each guarantee, and what would you run in production?
+- Your lease times come from application servers and the checks run in the database. What can go wrong, and how do you avoid it?
+- A worker's lease expires during a long pause, and it then completes the job. How do you stop that from causing harm?
+- How would you choose the lease duration for a checkout, and what happens if it is too short or too long?
+
+## Sources
+
+- PostgreSQL 18 documentation, [9.9.5 Current Date/Time](https://www.postgresql.org/docs/18/functions-datetime.html): `now()` returns the start time of the current transaction; `clock_timestamp()` the actual current time.
+- PostgreSQL 18 documentation, [SELECT, The Locking Clause](https://www.postgresql.org/docs/18/sql-select.html): `FOR UPDATE` with `NOWAIT` and `SKIP LOCKED`.

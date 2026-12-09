@@ -1,0 +1,33 @@
+direction: >-
+  Look at what your service knows when the second request with the same key arrives, and when it
+  learns it. If "have I seen this key?" is a read followed later by a write, two simultaneous requests
+  both see "no".
+approach: >-
+  Store each key in a table with a unique constraint, together with a fingerprint of the request (slot
+  and userId) and, once known, the response. Claim the key by inserting it before doing the work, in
+  the same transaction as the booking, so the database lets only one request own it. A request that
+  finds the key already claimed compares fingerprints (422 if different) and either replays the stored
+  response or, if the owner has not finished, answers 409.
+pseudocode: |-
+  if no Idempotency-Key header: book as before
+  begin transaction
+    try to insert (key, fingerprint) into idempotency keys   -- unique on key
+    if the insert conflicted:
+      read the existing row
+      if its fingerprint differs: respond 422
+      if it has a stored response: respond with it
+      otherwise: respond 409 (still in progress)
+    book the seat as before
+    store status and body against the key
+  commit, respond 201
+
+tracks:
+  python-django:
+    approach: >-
+      Store each key in a table with a unique constraint, together with a fingerprint of the request (slot
+      and userId) and, once known, the response. Claim the key by inserting it before doing the work, in
+      the same transaction as the booking, so the database lets only one request own it. A request that
+      finds the key already claimed compares fingerprints (422 if different) and either replays the stored
+      response or, if the owner has not finished, answers 409. If you claim with create() and catch
+      IntegrityError, put the insert in its own inner atomic() block (a savepoint) so the error does not
+      break the outer transaction; or claim with insert ... on conflict do nothing.

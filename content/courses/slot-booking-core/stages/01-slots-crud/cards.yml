@@ -1,0 +1,57 @@
+cards:
+  - slug: db-constraint-not-api-validation
+    type: what_breaks
+    front: >-
+      Your API passes `capacity: 0` straight to an INSERT, and the table has `CHECK (capacity > 0)`.
+      What does the client receive, and why is that a problem?
+    back: >-
+      The insert fails with a constraint violation that nothing maps, so the client gets a 500.
+      A 500 says "our fault, retry later"; the truth is "your request is wrong, do not retry".
+
+      Why: validation errors belong to the client (4xx); the constraint is a safety net, not the API's answer.
+  - slug: timestamptz-vs-timestamp
+    track: java-spring
+    type: short
+    front: >-
+      A client sends `startsAt: "2031-01-11T14:30:00+05:30"`. You store it in a Postgres `timestamp`
+      (without time zone) column via `LocalDateTime`. What is lost?
+    back: >-
+      The offset. You store 14:30 with no zone, so the instant (09:00Z) is gone, and every reader
+      guesses the zone.
+
+      Why: `timestamptz` stores an absolute instant; `timestamp` stores a wall-clock reading.
+  - slug: aware-vs-naive-datetime
+    track: python-django
+    type: short
+    front: >-
+      A client sends `startsAt: "2031-01-11T14:30:00+05:30"`. Your view drops the offset, builds a
+      naive `datetime(2031, 1, 11, 14, 30)` and saves it to a `DateTimeField`, with `USE_TZ = True`
+      and `TIME_ZONE = "UTC"`. What instant is stored, and what warns you?
+    back: >-
+      14:30 UTC, five and a half hours after the real 09:00Z. Django treats a naive datetime as being in
+      the default time zone and only emits a `RuntimeWarning` ("received a naive datetime").
+
+      Why: an aware datetime is an instant; a naive one is a wall-clock reading, like Postgres `timestamp`.
+  - slug: list-order-not-guaranteed
+    type: spot_bug
+    front: |-
+      ```sql
+      -- "returns slots earliest first"
+      select * from slots where experience_name = $1;
+      ```
+      It returned rows in start order in every test you ran by hand. What is wrong?
+    back: >-
+      Without ORDER BY, Postgres returns rows in whatever order the plan produces (often insertion
+      order). It changes with updates, vacuum or a different plan.
+
+      Why: SQL tables are unordered sets; only ORDER BY guarantees order.
+  - slug: index-for-the-list-query
+    type: short
+    front: >-
+      The most frequent query is `where experience_name = $1 order by starts_at`. Which single index
+      serves both the filter and the sort?
+    back: >-
+      A composite index on `(experience_name, starts_at)`. Rows for one name are stored adjacent
+      and already sorted, so there is no separate sort step.
+
+      Why: a B-tree on (a, b) is sorted by a, then b within each a.

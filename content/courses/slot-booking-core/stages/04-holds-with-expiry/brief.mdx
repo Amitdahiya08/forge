@@ -1,0 +1,67 @@
+## Scenario
+
+Checkout now has a payment step that takes a customer anywhere from twenty seconds to a few minutes. Product has seen two complaints: customers who paid and then found the slot "sold out", because someone else booked while they typed their card number; and slots that showed "sold out" all evening because abandoned checkouts never gave their seats back. Slot needs to reserve a seat for a customer while they pay, and give it back if they do not finish in time.
+
+## Contract
+
+Everything from the previous stages still holds, plus:
+
+**`POST /slots/{id}/holds`** reserves one seat for a customer for a limited time.
+
+```json
+{ "userId": "8e0c7d2a-0f0b-4a59-9d3e-2c7f4f1d6b11" }
+```
+
+| Case | Response |
+|---|---|
+| A seat is free | `201`, body is the hold (below) |
+| No seat is free | `409` |
+| No slot with that id | `404` |
+| `userId` missing or blank | `400` |
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | string or number | Your choice of identifier |
+| `slotId` | same as the slot's `id` | The slot |
+| `userId` | string | As sent |
+| `expiresAt` | string | ISO-8601 instant: when the hold was placed plus the hold duration |
+
+The hold duration comes from the environment variable **`HOLD_TTL_SECONDS`**. Forge sets it to `2` in tests; use a sensible default such as `600` when it is not set.
+
+**`POST /holds/{id}/confirm`** (no body) turns a live hold into a booking.
+
+| Case | Response |
+|---|---|
+| The hold is live | `201`, body is the booking (`id`, `slotId`, `userId`, as in the booking stage) |
+| The hold was already confirmed | `409` |
+| The hold has expired | `410` |
+| No hold with that id | `404` |
+
+Seats and holds:
+
+- A hold that is neither confirmed nor expired **takes a seat**. `remaining` is `capacity` minus confirmed bookings minus live holds, and `POST /slots/{id}/bookings` and `POST /slots/{id}/holds` both answer `409` when `remaining` is 0.
+- Confirming a hold does not change `remaining`: the seat moves from the hold to the booking. The booking appears in `GET /slots/{id}/bookings`.
+- After a hold's `expiresAt` passes, its seat is free again **within 2 seconds**, and it can no longer be confirmed.
+- The no-oversell guarantee from the previous stage now covers holds and bookings together, and confirming the same hold from several requests at once creates exactly one booking.
+
+## Not specified
+
+- Whether holds and bookings share a table, and how expired holds are recognised or cleaned up.
+- Whether anything runs in the background.
+- Clock source, as long as `expiresAt` is within about a second of the request time plus `HOLD_TTL_SECONDS`.
+
+## Done when
+
+The test runs **5 times**, and every run must pass:
+
+- A hold on a 2-seat slot returns `201` with an `expiresAt` about 2 s ahead, and `remaining` drops to 1. A direct booking then takes the other seat; a further hold or booking gets `409`.
+- Confirming the hold returns `201` with the hold's `userId`; `remaining` stays 0; both bookings are listed; confirming again returns `409`; an unknown hold returns `404`.
+- On a 1-seat slot, a hold blocks bookings until it expires; then `remaining` returns to 1, confirming the expired hold returns `410`, and a booking succeeds.
+- 30 customers place holds on a 3-seat slot at the same moment: exactly 3 get `201`.
+- 10 requests confirm the same hold at the same moment: exactly one gets `201`, the rest `409`, and the slot has one booking.
+
+## Think about
+
+- At the instant a hold expires, a confirm for that hold and a booking from another customer arrive together. Which should win, and what makes your code guarantee it?
+- If you use a background job to expire holds, what does a customer see between `expiresAt` and the next time the job runs?
+- What do you want to happen to holds if your service restarts?

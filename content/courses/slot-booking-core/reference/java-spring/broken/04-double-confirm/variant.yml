@@ -1,0 +1,5 @@
+description: confirm() checks confirmed_at without locking the slot or the hold, so two simultaneous confirms both proceed; the unique hold_id index then turns the second into a 500.
+stage: holds-with-expiry
+expect: fail
+runs: 3
+message_includes: "confirmed by 10 requests at the same moment"

@@ -1,0 +1,36 @@
+questions:
+  - question: >-
+      Compare a pessimistic row lock (SELECT ... FOR UPDATE) with optimistic concurrency (a version
+      check or SERIALIZABLE with retry) for booking the last seats of a popular slot. When does each win?
+    rubric:
+      - Pessimistic locking makes conflicting requests wait in turn; it is simple and wastes no work, but serialises the hot row and holds connections while waiting
+      - Optimistic concurrency lets requests proceed and aborts losers, which then retry; little blocking when conflicts are rare
+      - Under heavy contention on one row, optimistic retries waste work and can starve; pessimistic locking behaves more predictably
+      - With low contention or long user think-time, optimistic avoids holding locks
+      - Either way the outcome must be "201 while seats remain, 409 only when full"
+    misconception: >-
+      "Optimistic is always faster": under high contention on one row it does repeated wasted work.
+  - track: java-spring
+    question: >-
+      Your service uses @Transactional and SELECT ... FOR UPDATE, but oversells under load. Name two
+      ways the lock can fail to protect you in a Spring application.
+    rubric:
+      - Self-invocation, where the annotated method is called from the same class so the proxy (and the transaction) is skipped
+      - Auto-commit, where without a real transaction the lock is released at the end of the statement
+      - Locking a different row (or none) than the one every competing request locks, for example counting bookings without locking the slot
+      - Checking outside the transaction and writing inside it
+    misconception: >-
+      "FOR UPDATE locks the table": it locks only the matching rows, and only until the transaction ends.
+
+  - track: python-django
+    question: >-
+      Your service uses transaction.atomic() and select_for_update(), but oversells under load. Name two
+      ways the lock can fail to protect you in a Django application.
+    rubric:
+      - The atomic block that took the lock ends (and commits) before the check and the insert, so they run unprotected
+      - Code outside any atomic block runs in autocommit, where each statement is its own transaction
+      - Locking a different row (or none) than the one every competing request locks, for example counting bookings without locking the slot
+      - Checking outside the transaction and writing inside it
+    misconception: >-
+      "A nested atomic block starts its own transaction": it is a savepoint, and the lock is held until
+      the outermost block commits.

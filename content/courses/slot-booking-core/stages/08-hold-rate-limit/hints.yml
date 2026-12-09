@@ -1,0 +1,17 @@
+direction: >-
+  Send yourself 12 simultaneous holds for one user and count how many get through. If it is more than
+  5, look at the gap between reading the user's usage from Redis and writing it back.
+approach: >-
+  Pick an algorithm that limits bursts and refills steadily: a token bucket (capacity 5, refill one token
+  every 2 seconds) or a sliding window. Make the check and the update one atomic step in Redis: a Lua
+  script run with EVAL, or INCR-based counters whose result decides. Compute Retry-After from the state
+  you just read, rounded up to whole seconds.
+pseudocode: |-
+  on POST /slots/{id}/holds for userId:
+    run atomically in Redis (one EVAL), key = ratelimit:holds:<userId>:
+      read tokens and last refill time (default: 5 tokens, now)
+      tokens = min(5, tokens + (now - last) / 2 seconds)
+      if tokens >= 1: tokens -= 1, save, return allowed
+      else: save, return denied with wait = ceil((1 - tokens) * 2 seconds)
+    denied -> 429, Retry-After: wait (at least 1)
+    allowed -> place the hold as before

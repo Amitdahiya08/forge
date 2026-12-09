@@ -1,0 +1,4 @@
+description: Calls the provider without an Idempotency-Key and retries when the connection drops, so a charge that went through is made a second time.
+stage: payment-state-machine
+expect: fail
+message_includes: "so the provider should hold exactly 1 succeeded charge"

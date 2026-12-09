@@ -1,0 +1,5 @@
+description: Uses SERIALIZABLE isolation instead of a lock but never retries, so serialization failures reach the client as 500s.
+stage: no-oversell
+expect: fail
+runs: 3
+message_includes: "Every response should be 201 or 409"

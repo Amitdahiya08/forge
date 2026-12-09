@@ -1,0 +1,87 @@
+cards:
+  - slug: not-in-null-orphans
+    type: spot_bug
+    front: |-
+      ```sql
+      select id from orders
+      where status = 'awaiting_shipment'
+        and id not in (select order_ref from shipments);
+      ```
+      The shipping provider's import sometimes writes a shipment with a null `order_ref`. Since
+      then this orphan check has returned no rows. Why, and what do you write instead?
+    back: >-
+      If the subquery returns any null, `id not in (...)` is null rather than true for every row, so
+      nothing matches. Use `not exists (select 1 from shipments s where s.order_ref = o.id)` or a
+      `left join ... where s.order_ref is null`.
+
+      Why: SQL's NOT IN follows three-valued logic, and PostgreSQL documents the null result.
+  - slug: crash-between-calls
+    type: what_breaks
+    front: >-
+      A service inserts an invoice as `pending`, asks the provider to charge the card, then marks the
+      invoice `paid`. The process is killed after the provider charges but before the update. The
+      customer never retries. What state is left, and what will finish it?
+    back: >-
+      The customer has been charged and the invoice says `pending` forever. No request will finish
+      it. Only a job that lists the provider's charges and matches them by the reference you sent can
+      mark it paid.
+
+      Why: no transaction spans your database and the provider, so a crash can stop between them.
+  - slug: grace-window-too-short
+    type: what_breaks
+    front: >-
+      A reconciler marks any `pending` transfer with no matching bank line as `failed` after 5
+      minutes, and failed transfers are re-sent. The bank posts statement lines up to 30 minutes
+      late. What happens?
+    back: >-
+      Transfers that the bank already accepted are marked failed and sent again, so the recipient is
+      paid twice. The late bank lines then show up as mismatches.
+
+      Why: absence from a list only proves something once that list is complete for the time window.
+  - slug: reconciler-race-read-then-write
+    track: java-spring
+    type: spot_bug
+    front: |-
+      ```java
+      var status = jdbc.queryForObject(
+          "select status from payouts where id = ?", String.class, id);
+      if (status.equals("pending") && !bank.hasReference(id)) {
+          jdbc.update("update payouts set status = 'failed' where id = ?", id);
+      }
+      ```
+      A slow live request marks the same payout `sent` while this runs. What can go wrong?
+    back: >-
+      The live request can commit `sent` between the read and the update, and the reconciler then
+      overwrites it with `failed`. Put the condition in the write (`... where id = ? and status =
+      'pending'`) and check the row count, or lock the row with FOR UPDATE first.
+
+      Why: the decision was made on a value that changed before the write landed.
+  - slug: reconciler-race-read-then-write-django
+    track: python-django
+    type: spot_bug
+    front: |-
+      ```python
+      status = Payout.objects.values_list("status", flat=True).get(pk=payout_id)
+      if status == "pending" and not bank.has_reference(payout_id):
+          Payout.objects.filter(pk=payout_id).update(status="failed")
+      ```
+      A slow live request marks the same payout `sent` while this runs. What can go wrong?
+    back: >-
+      The live request can commit `sent` between the read and the update, and the reconciler then
+      overwrites it with `failed`. Put the condition in the write
+      (`filter(pk=payout_id, status="pending").update(...)`) and check that it returns 1, or lock the
+      row with `select_for_update()` inside `atomic()` first.
+
+      Why: the decision was made on a value that changed before the write landed.
+  - slug: read-recon-log
+    type: read_output
+    front: >-
+      Your reconciler's log for the last day shows 140 `marked_sent`, 0 `marked_failed`, 3
+      `missing_here`, 0 `mismatched`. Which number needs a person today, and what does the 140 tell
+      you?
+    back: >-
+      The 3 `missing_here`: money moved for something you have no record of, which needs a refund or
+      an investigation. The 140 says requests regularly die between the external call and the local
+      update, which is worth fixing at the source.
+
+      Why: auto-repairs are a symptom to track, and unexplained money movements need a decision.

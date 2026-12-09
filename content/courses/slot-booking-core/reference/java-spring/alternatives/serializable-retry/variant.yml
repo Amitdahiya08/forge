@@ -1,0 +1,4 @@
+description: Optimistic design for booking and holding. No row lock on the slot; those transactions run at SERIALIZABLE and the controller retries them with jittered backoff when Postgres reports a serialization failure.
+stage: reconciliation
+expect: pass
+runs: 2

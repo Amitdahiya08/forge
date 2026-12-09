@@ -1,0 +1,178 @@
+---
+title: "Idempotency keys: making a retried write happen once"
+summary: Why clients retry writes they cannot see the result of, what the server must store to answer a retry, and how a unique constraint settles two copies arriving at once.
+minutes: 14
+---
+
+## Why it matters
+
+A customer taps "Send 500" in a banking app on a train. The request reaches the server, the transfer commits, and the response is lost when the phone changes cell. The app has no way to tell "never arrived" from "arrived and succeeded", so it does the only safe-looking thing and sends the request again. Without protection, the second copy is a second transfer: the customer sent 500 once and lost 1,000. Every client that retries a write (an SDK, a queue consumer, a load balancer) can do the same to you.
+
+## The idea
+
+Retries are not a bug in the client. They are the only sensible response to three situations you cannot design away:
+
+- **Client timeouts.** The client stops waiting after N seconds. The server may still be working, or may have finished a millisecond after the client gave up.
+- **Lost responses.** Mobile networks and proxies drop connections after the request was delivered. The work happened, the answer did not arrive.
+- **At-least-once delivery.** Queues and webhook senders redeliver any message that was not acknowledged. A consumer that crashes after doing the work but before acknowledging gets the message again.
+
+In all three, the client does not know whether the write happened. The fix is to let the client name the operation. It generates a random **idempotency key** (a UUID) once per user intent and sends it on every attempt, for example in an `Idempotency-Key` header. The server keeps a record per key, and answers any repeat from that record instead of doing the work again.
+
+The record holds three things:
+
+1. **The key**, unique, scoped to the caller. In practice the primary key is `(client_id, key)`, so two clients cannot collide.
+2. **A request fingerprint**, a hash of the method, path and canonical body. A retry with the same key must carry the same request. If the fingerprint differs, the client has a bug (it reused a key for a different transfer), and replaying the old response would hide it. The IETF draft for the header recommends `422` for this.
+3. **The response**, status code and body, so a replay returns exactly what the first attempt returned, including the new transfer's id.
+
+The hard case is two copies **in flight at once**: the original is still running when the retry arrives. Reading "does this key exist?" and then inserting is the same check-then-write race as lesson 2. The fix is to make the insert itself the check. Insert the key first with `insert ... on conflict do nothing returning key`. A unique index lets exactly one insert succeed. The winner gets a row back and does the work. The loser gets no row and knows someone else owns the key.
+
+What the loser sees depends on when the winner commits:
+
+- **One transaction for key and work.** The winner's key row is uncommitted while it works. Postgres makes the second inserter **wait** to see whether the first commits. If it commits, the loser gets no row and can read the stored response. If it rolls back, the loser's insert succeeds and it does the work itself.
+- **Key committed first, work in a second transaction.** The loser sees the key at once with no response yet. The draft recommends `409 Conflict` for "a request is outstanding for this key". The client retries later.
+
+**What to store for failures.** Store outcomes that the operation decided: "insufficient funds" (`422`) is the answer, and a retry must get the same answer, not a different one because the balance changed in between. Do not store a response for a request rejected before any work started (a malformed body), since nothing happened. For a `5xx`, you must choose. If the key and the work share a transaction, an unexpected failure rolls back both, and the retry runs fresh. Stripe chose the other way for its v1 API: it saves the first response once execution has begun, including `500` errors, and tells clients to treat a `500` as an indeterminate outcome to reconcile.
+
+**Expiry.** Key records cannot live forever. Stripe documents that keys may be pruned once they are at least 24 hours old, and that a key reused after pruning starts a new request. Your expiry window must be longer than the longest time a client can keep retrying, including a phone that queues requests while offline.
+
+## Worked example
+
+A transfers service, Postgres 18.7, two `psql` sessions, B starting 0.3 s after A. Both carry key `tr-7f3a` with fingerprint `b1946ac9`. The table:
+
+```sql
+create table idempotency_keys (
+  key           text primary key,
+  request_hash  text not null,
+  response_code int,
+  response_body jsonb,
+  created_at    timestamptz not null default now()
+);
+```
+
+**Run 1: one transaction, A commits.** A inserts the key, pauses for a second (a slow request), inserts the transfer, stores the response and commits. B runs the same insert:
+
+```text
+-- session A
+insert into idempotency_keys (key, request_hash)
+values ('tr-7f3a', 'b1946ac9') on conflict (key) do nothing returning key;
+   key
+---------
+ tr-7f3a
+INSERT 0 1
+-- ... insert transfer, update response_code = 201, commit
+
+-- session B
+insert into idempotency_keys (key, request_hash)
+values ('tr-7f3a', 'b1946ac9') on conflict (key) do nothing returning key;
+ key
+-----
+(0 rows)
+INSERT 0 0
+Time: 693.107 ms
+select request_hash, response_code, response_body from idempotency_keys where key = 'tr-7f3a';
+ request_hash | response_code |   response_body
+--------------+---------------+--------------------
+ b1946ac9     |           201 | {"transfer_id": 1}
+```
+
+B waited 0.7 s for A's commit, got no row, compared the fingerprint, and replayed `201` with transfer 1. The `transfers` table holds one row.
+
+```mermaid
+sequenceDiagram
+    participant A as Attempt A
+    participant DB as Postgres
+    participant B as Retry B
+    A->>DB: begin, insert key tr-7f3a
+    DB-->>A: 1 row (A owns key)
+    B->>DB: begin, insert key tr-7f3a
+    Note over B,DB: B waits on A's uncommitted key
+    A->>DB: insert transfer, store 201, commit
+    DB-->>B: 0 rows
+    B->>DB: select stored response
+    DB-->>B: 201, transfer_id 1
+```
+
+**Run 2: A rolls back.** Same scripts, but A ends with `rollback`, as an exception would:
+
+```text
+-- session B
+insert into idempotency_keys (key, request_hash)
+values ('tr-7f3a', 'b1946ac9') on conflict (key) do nothing returning key;
+   key
+---------
+ tr-7f3a
+INSERT 0 1
+Time: 657.712 ms
+```
+
+After waiting, B's insert succeeded. B now owns the key and performs the transfer. The failed attempt left nothing behind.
+
+**Run 3: key committed on its own first.** A inserts the key in auto-commit, then does the work in a separate transaction:
+
+```text
+-- session B
+INSERT 0 0
+Time: 1.087 ms
+ request_hash | response_code | response_body
+--------------+---------------+---------------
+ b1946ac9     |               |
+```
+
+No wait: B sees the key at once with no response, and should answer `409`.
+
+<Java>
+
+<Callout type="warn" title="Where Spring hides the boundary">
+
+Which run you built depends on where your transactions start and end, and Spring decides that from annotations you may not be looking at.
+
+- If the controller calls `keys.claim(key)` and then `transfers.create(...)`, and each is its own `@Transactional` bean method, you have built run 3 by accident. A crash between the two calls leaves a key with no response, and every retry gets `409` forever. Run 3 needs a recovery rule, such as letting a retry take over a key that has been in progress for longer than a lease.
+- `@Transactional(propagation = REQUIRES_NEW)` on the claim does the same thing on purpose: Spring runs the claim in an independent physical transaction that commits on its own, whatever the outer one does later ([Spring reference, propagation](https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/tx-propagation.html)).
+- By default Spring rolls back only on unchecked exceptions ([Spring reference, rolling back](https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/rolling-back.html)). A checked exception thrown after the key insert commits the key without a response.
+- Store the response DTO inside the transaction that did the work. A filter that captures the serialised response runs after the commit, which reopens the gap.
+
+</Callout>
+
+</Java>
+
+<Python>
+
+<Callout type="warn" title="Where Django hides the boundary">
+
+Which run you built depends on where your `atomic` blocks start and end.
+
+- Django runs in autocommit. If the view calls `claim_key(key)` and then `create_transfer(...)` with no block around both, or each helper opens its own block, the claim commits alone: run 3 by accident.
+- A nested `atomic` is a savepoint: its work commits only when the outermost block does. `atomic(durable=True)` raises `RuntimeError` if it is ever nested.
+- `atomic` rolls back only when an exception leaves the block. Catch an application error inside it and return a 500 from there, and the key commits without a response.
+- Store the response inside the block. Middleware runs after the view has returned and committed.
+
+</Callout>
+
+</Python>
+
+## How it fails in production
+
+**Check-then-insert on the key.** The service runs `select` on the key, finds nothing, then inserts. Two copies arriving together both find nothing, and without a unique constraint, both transfer. The symptom is duplicate transfers in pairs a few milliseconds apart, carrying the same key, during network trouble.
+
+**Keys stuck in progress.** A split design with no recovery rule. After a deploy or an out-of-memory kill, some customers get `409` on every retry, and the key table shows rows with a null response and an old `created_at`.
+
+**Expiry shorter than retries.** A nightly job deletes keys older than an hour, while the mobile app retries queued requests when it comes back online. The symptom is rare duplicates, clustered after outages, whose second copy arrived hours after the first.
+
+## What interviewers probe
+
+- Two requests with the same key arrive 5 ms apart. Walk through exactly what each does and what the second one returns.
+- Why store a fingerprint of the request, and what do you return when it does not match?
+- Should the key record and the business write share one transaction? What does each choice cost?
+- What do you store when the first attempt fails with a `5xx`, and how does that change what the client must do?
+
+## Sources
+
+- IETF HTTPAPI working group, [The Idempotency-Key HTTP Header Field](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/) (draft 09): fingerprints, `422` for a reused key with a different payload, `409` for a request still in progress, and published expiry policies.
+- PostgreSQL 18 documentation, [INSERT](https://www.postgresql.org/docs/18/sql-insert.html): `ON CONFLICT DO NOTHING`, and that `RETURNING` returns only rows actually inserted.
+- Stripe API reference, [Idempotent requests](https://docs.stripe.com/api/idempotent_requests): saved status and body including `500` errors, parameter comparison, and pruning after 24 hours.
+
+<Python>
+
+- Django documentation, [Database transactions](https://docs.djangoproject.com/en/6.1/topics/db/transactions/): autocommit, savepoints, `durable=True` and rollback on exceptions.
+
+</Python>

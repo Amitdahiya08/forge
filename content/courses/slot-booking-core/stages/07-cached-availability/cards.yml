@@ -1,0 +1,84 @@
+cards:
+  - slug: delete-not-update-on-write
+    type: what_breaks
+    front: >-
+      Two admins change a product's price within a millisecond: one to 1799, then one to 1699. Each,
+      after committing, runs `SET price:sku-42 <new price> EX 300`. What can the cache end up holding?
+    back: >-
+      1799, while the database says 1699: the two SETs can reach Redis in the opposite order to the
+      commits, and the wrong value stays until the TTL ends. Deleting the key instead leaves the same
+      result in either order.
+
+      Why: deletes are order-independent, writes of values are not unless they carry a version.
+  - slug: stale-write-back-race
+    type: short
+    front: >-
+      Reader A misses, reads price 1999 from Postgres, and stalls. Writer B commits 1799 and runs `DEL`.
+      A then runs `SET price 1999 EX 300`. What do users see, for how long, and what bounds it?
+    back: >-
+      The old price, 1999, for up to 300 seconds, even though invalidation ran correctly. Only the TTL
+      bounds it (or a version check on the fill).
+
+      Why: invalidation clears the cache once; a fill that started before the write can land after it.
+  - slug: unlock-without-token
+    track: java-spring
+    type: spot_bug
+    front: |-
+      ```java
+      if (redis.opsForValue().setIfAbsent(lockKey, "1", Duration.ofSeconds(3))) {
+          try {
+              long p = repo.load(sku);   // sometimes takes 5 s
+              redis.opsForValue().set(key, Long.toString(p), ttl);
+          } finally {
+              redis.delete(lockKey);
+          }
+      }
+      ```
+      What goes wrong when a load takes 5 seconds?
+    back: >-
+      The lock expires after 3 s, a second caller takes it, and the first caller's `delete` then removes
+      the second caller's lock, letting a third load start. Store a random token and release with a
+      compare-and-delete script.
+
+      Why: a lock with an expiry can be lost while you still think you hold it.
+  - slug: unlock-without-token-django
+    track: python-django
+    type: spot_bug
+    front: |-
+      ```python
+      if r.set(lock_key, "1", nx=True, ex=3):
+          try:
+              p = load_price(sku)          # sometimes takes 5 s
+              r.set(key, p, ex=ttl)
+          finally:
+              r.delete(lock_key)
+      ```
+      What goes wrong when a load takes 5 seconds?
+    back: >-
+      The lock expires after 3 s, a second caller takes it, and the first caller's `delete` then removes
+      the second caller's lock, letting a third load start. Store a random token and release with a
+      compare-and-delete script.
+
+      Why: a lock with an expiry can be lost while you still think you hold it.
+  - slug: keyspace-hits-overcount
+    type: read_output
+    front: >-
+      After `CONFIG RESETSTAT`, your service handles one cache miss and one cache hit, using a
+      `SET NX PX` lock, a `PTTL` check and a Lua unlock script. `INFO stats` shows `keyspace_hits:5`,
+      `keyspace_misses:1`. Is the cache hit rate 83%?
+    back: >-
+      No. The real hit rate is 50%. `keyspace_hits` counts every successful key lookup on the server,
+      including `PTTL`, `TTL` and the `GET` inside the script.
+
+      Why: measure cache hit rate in the application per cache, and use INFO only for server-wide trends.
+  - slug: redis-down-fallback
+    type: what_breaks
+    front: >-
+      Redis stops answering. Your client timeout is 10 seconds and every miss or error falls through to
+      Postgres. What do you see within a minute?
+    back: >-
+      Every request waits 10 s, then queries Postgres; request threads pile up and the connection pool
+      empties under the full read load. Use a short timeout, a circuit breaker and a cap on concurrent
+      database fallbacks.
+
+      Why: falling back to the database turns a cache outage into a database stampede.

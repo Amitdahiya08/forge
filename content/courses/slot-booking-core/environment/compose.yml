@@ -1,0 +1,56 @@
+# Dependencies for slot-booking-core. Started by Forge as compose project
+# "forge-slot-booking-core". Host ports must match packages/runner/src/env.ts.
+# All ports bind to 127.0.0.1 only.
+name: forge-slot-booking-core
+services:
+  postgres:
+    image: postgres:18-alpine
+    # pg_stat_statements lets stage tests count the statements your service
+    # sends (stage 7); max_connections leaves room for larger pools (stage 9).
+    command: ["postgres", "-c", "shared_preload_libraries=pg_stat_statements", "-c", "pg_stat_statements.track=top", "-c", "max_connections=200"]
+    environment:
+      POSTGRES_USER: forge
+      POSTGRES_PASSWORD: forge
+      POSTGRES_DB: slot
+    ports:
+      - "127.0.0.1:54329:5432"
+    # Data is disposable: every stage run drops and recreates the database.
+    tmpfs:
+      - /var/lib/postgresql:size=1g
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U forge -d postgres"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+    mem_limit: 1g
+
+  redis:
+    image: redis:8-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:63799:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+    mem_limit: 256m
+
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.12.0
+    command: ["-host=0.0.0.0", "-config=/config/toxiproxy.json"]
+    volumes:
+      - ./toxiproxy.json:/config/toxiproxy.json:ro
+    ports:
+      - "127.0.0.1:58474:8474"
+      - "127.0.0.1:54330:54330"
+      - "127.0.0.1:63800:63800"
+    healthcheck:
+      test: ["CMD", "/toxiproxy-cli", "list"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    mem_limit: 128m

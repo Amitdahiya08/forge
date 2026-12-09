@@ -1,0 +1,4 @@
+description: Treats a dropped connection as a decline and fails the payment, although the provider may already have charged the card.
+stage: payment-state-machine
+expect: fail
+message_includes: "The provider made the charge, so the payment must end SUCCEEDED"

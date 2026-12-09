@@ -1,0 +1,29 @@
+## Why this chapter
+
+In the last stage, many customers booking at once could get more bookings than there were seats. In real life, support then calls customers to cancel. This chapter makes your booking correct no matter how many requests arrive together.
+
+## What you will build
+
+No new endpoint. Your booking endpoint must never confirm more bookings than the slot's capacity, and must still say yes while a seat is free, even if the request has to wait. Under load every answer must be `201` or `409`, never a `5xx`. The test runs 5 times and every run must pass.
+
+## Steps
+
+1. Re-read the concurrency note from your last result: how many bookings did your service confirm for 5 seats?
+2. In your booking code, find the exact moment between reading how many seats are taken and saving the booking. That gap is the problem.
+3. Read the lesson's "The idea" section. It compares more than one way to close that gap, and what each costs. Pick one you can explain.
+
+<Python>
+
+Your service runs as several separate processes, so a lock or counter in a Python variable is not shared between them.
+
+</Python>
+
+4. Make your change and run the tests. If you see too many `201` responses, the gap is still open.
+5. If you see `409` while seats were still free, or a `5xx`, a request that lost a conflict is giving up or crashing. It needs to wait or try again.
+6. Run the tests a few more times. A race can pass once by luck.
+
+## Words you will meet
+
+**lock**: a mark on a row that makes other transactions wait before they change it.
+**contention**: many requests wanting the same row at the same time.
+**retry**: running the whole operation again after it failed because of a conflict.

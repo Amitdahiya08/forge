@@ -1,0 +1,18 @@
+direction: >-
+  Write down, for one slot, what "seats taken" means now that holds exist, and check every endpoint
+  (GET slot, book, hold, confirm) uses that same definition at the moment it decides. Then look at
+  confirm: what is it checking, and could two confirms both pass that check?
+approach: >-
+  Store holds with an expiry instant and a confirmed marker. Count a hold as taking a seat only while
+  it is unconfirmed and unexpired, and compute that at decision time rather than relying on a cleanup
+  job. Booking, holding and confirming must all serialise per slot with the protection you built in the
+  previous stage. Confirm must re-check, under that protection, that the hold is still unconfirmed and
+  unexpired before writing.
+pseudocode: |-
+  seats taken(slot, now) = bookings for slot + holds for slot where not confirmed and expires-at > now
+  POST hold: protect the slot; if taken >= capacity -> 409; insert hold with expires-at = now + TTL; 201
+  POST book: protect the slot; same check against taken (holds included); insert booking; 201
+  POST confirm:
+    find the hold (404 if absent); protect its slot and the hold
+    if confirmed -> 409; if expires-at <= now -> 410
+    mark the hold confirmed and insert the booking in the same transaction; 201

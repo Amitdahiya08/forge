@@ -1,0 +1,23 @@
+questions:
+  - question: >-
+      Two requests with the same Idempotency-Key arrive 5 ms apart while the first is still running.
+      Walk through what each one does and what the second one returns.
+    rubric:
+      - The key is claimed by an insert against a unique constraint (insert first), not by a read followed by an insert
+      - Exactly one insert succeeds; that request does the work and stores the response with the key
+      - If key and work share a transaction, the second insert waits for the first to commit, then reads and replays the stored response (or does the work itself if the first rolled back)
+      - If the key was committed separately first, the second request sees it with no response and gets a conflict (409) to retry later
+      - The second request compares the request fingerprint before replaying
+    misconception: >-
+      "Check whether the key exists first, then insert it": two concurrent requests can both see no key.
+  - question: >-
+      Should the idempotency key record and the business write share one database transaction? What
+      does each choice cost, and what do you store when the first attempt fails?
+    rubric:
+      - Shared transaction means a failure rolls back both, so a retry runs fresh, but a concurrent duplicate waits and holds a connection
+      - Separate transactions let a duplicate get an immediate 409, but a crash between them leaves a key stuck in progress unless there is a recovery rule
+      - Decided outcomes such as a 4xx business rejection are stored and replayed; requests rejected before any work started are not
+      - For 5xx there is a choice, either roll back the key so the retry re-executes, or store the 500 as Stripe does and have the client reconcile
+    misconception: >-
+      "Store every response, including 500s, and the problem is solved": a stored 500 tells the client
+      nothing about whether the work happened.

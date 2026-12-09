@@ -1,0 +1,21 @@
+direction: >-
+  List the records that exist after a crash at each point of your payment flow: before the charge, after
+  the charge but before you saved the outcome, after saving. For each, which side (yours or the
+  provider's) knows the truth, and what single action repairs it?
+approach: >-
+  A pass has two halves. From your side: for each payment PENDING longer than 5 s, ask the provider by
+  reference and complete it with the same conditional "PENDING to outcome" transition the webhook uses.
+  From the provider's side: list all charges, and for each succeeded, unrefunded charge whose reference
+  is not a payment you can complete, refund it. Because every repair is a conditional update or an
+  idempotent provider call, running passes repeatedly, or alongside live webhooks, is safe.
+pseudocode: |-
+  POST /admin/reconcile (and every <= 30 s):
+    for each payment with status PENDING and created more than 5 s ago:
+      charges = GET /charges?reference=<payment id>
+      if any succeeded: complete(payment, succeeded) else complete(payment, failed)
+    for each charge in GET /charges where status = succeeded and not refunded:
+      payment = find payment by reference
+      if none: POST /charges/<id>/refunds
+      else if payment is PENDING: complete(payment, succeeded)
+    respond 200
+  complete(...) is the same conditional transition the webhook handler uses

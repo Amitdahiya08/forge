@@ -1,0 +1,33 @@
+## Scenario
+
+At 02:10 the database's storage stalled for four minutes. Slot did not crash: it just stopped answering. Every request thread waited on the database, the load balancer's health checks timed out, and customers stared at spinners until their apps gave up. When storage recovered, Slot stayed stuck until someone restarted it. Make Slot fail fast and honestly when its database hangs, keep working when the database is merely slow, and recover by itself.
+
+## Contract
+
+Everything from the previous stages still holds, plus:
+
+- **Hung database.** When Postgres stops responding (connections stay open, nothing comes back), `POST /slots`, `POST /slots/{id}/bookings` and `POST /slots/{id}/holds` answer **`503` within 3 seconds**. Reads may answer from the cache (`200`) or `503`, also within 3 seconds.
+- **Slow database.** When every response from Postgres is delayed by 300 ms, 30 simultaneous `POST /slots` requests all succeed (`201`) within 10 seconds.
+- **Recovery.** Once Postgres responds again, writes succeed within 5 seconds, without restarting your service.
+
+Forge produces both conditions with Toxiproxy, which sits between your service and Postgres (that is why `JDBC_DATABASE_URL` points at port 54330).
+
+## Not specified
+
+- Pool size and every timeout value, as long as the rules above hold.
+- Whether you add a `Retry-After` header to `503`.
+- The response body of a `503`.
+
+## Done when
+
+The test runs once per test run (each check depends on the state the previous one leaves the pool in):
+
+- With Postgres slowed by 300 ms, 30 simultaneous slot creations all return `201`.
+- With Postgres hung, a slot creation, a booking and a hold each answer `503` in at most 3 seconds.
+- After Postgres recovers, a slot creation succeeds within 5 seconds.
+
+## Think about
+
+- Which of the timeouts in your stack still fires if the database never receives your query at all?
+- With 10 connections and 300 ms per query, how long does the 30th request wait for a connection, and how does that compare with your timeouts?
+- After a hang, what state are the connections in your pool in, and who notices?

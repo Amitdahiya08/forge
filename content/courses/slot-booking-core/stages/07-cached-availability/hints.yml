@@ -1,0 +1,17 @@
+direction: >-
+  Follow one GET when the cache is empty, and fifty GETs that arrive together when it is empty. Count
+  how many of them reach Postgres. Then follow a booking: which cached value could still be served
+  after it commits, and for how long?
+approach: >-
+  Cache-aside: read Redis first; on a miss, load from Postgres and store with a short TTL that never
+  outlives the next hold expiry. Invalidate (delete) the key after every write that changes seats commits.
+  To stop a stampede, let only one request rebuild a missing key: take a short Redis lock (SET key NX PX)
+  and have the others wait briefly and re-read the cache, or coalesce concurrent loads inside the service.
+pseudocode: |-
+  GET slot:
+    value = redis GET avail:<slot>; if present -> respond from it
+    if redis SET lock:<slot> NX PX 2000 succeeds:
+      load slot + remaining from Postgres; SET avail:<slot> value PX ttl; DEL lock; respond
+    else: wait a few ms, re-read avail:<slot>; repeat until present or a deadline, then load directly
+  after any write that changes seats commits: DEL avail:<slot>
+  ttl = min(a few seconds, time until the slot's next live hold expires)

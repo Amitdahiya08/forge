@@ -1,0 +1,5 @@
+# Gauntlet release gate for the python-django track: the reference passes each
+# scenario N times running. No broken variants: the java-spring variants already
+# show that the gauntlet invariants catch the bugs they target.
+reference_runs: 5
+variants: []

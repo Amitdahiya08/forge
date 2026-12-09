@@ -1,0 +1,191 @@
+---
+title: Locks, conditional writes and optimistic retries
+summary: Three ways to make "check, then write" safe, what each costs, and where your framework quietly ends your transaction.
+minutes: 14
+interview_signal: ticket-booking
+---
+
+## Why it matters
+
+Once you have seen a race, you need a fix you can defend in a design review. A fix that "seems to work" fails twice a month in production instead of twice a minute, which is worse, because nobody can reproduce it. Each correct fix makes the database refuse or delay the second of two conflicting decisions, and they differ in who waits, who retries and what it costs at the hot spot. Interviewers ask about this trade-off by name.
+
+## The idea
+
+The race you saw in the last lesson comes from a decision made on data that can change before the write lands. You can make it safe in three ways.
+
+**1. Pessimistic locking: make others wait.** `SELECT ... FOR UPDATE` reads rows and locks them until your transaction ends. Any other transaction that tries to lock, update or delete those rows waits. By the time it gets the row, your write is committed, and it reads the new value. Every transaction that decides about this row must take the same lock first. The lock is held to `COMMIT` or `ROLLBACK`, not to the end of the statement, so it only protects you inside a real transaction.
+
+**2. Conditional write: make the write check itself.** Put the condition into the write: `update ... set balance = balance - 80 where id = 1 and balance >= 80`. Under Read Committed, a second updater waits for the first, then re-evaluates the `WHERE` clause against the committed row. If the condition no longer holds, it updates nothing. Your code reads the affected row count: 1 means it worked, 0 means the condition failed. This is one statement, so there is no gap between check and write. It works when the condition can be written against the row being updated.
+
+**3. Optimistic concurrency: let everyone go, fail the loser, retry.** No one waits. Either keep a `version` column and update with `where version = :versionYouRead`, so a row count of 0 means someone else got there first. Or run at `SERIALIZABLE` and let Postgres abort one of any two transactions whose reads and writes conflict, with SQLSTATE `40001`. Either way, the loser must **retry the whole transaction**: re-read, re-decide, re-write. Without the retry, you have swapped wrong data for errors.
+
+How they compare:
+
+| | Pessimistic lock | Conditional write | Optimistic + retry |
+|---|---|---|---|
+| Under heavy contention on one row | Requests queue; predictable | Requests queue briefly | Many aborts and retries; wasted work |
+| Under low contention | Small cost per request | Cheapest | Cheapest |
+| Holds a database connection while waiting | Yes | Briefly | No, but retries use it again |
+| Works when the check spans many rows | Yes, if you lock a shared parent row | Only if expressible in one statement | Yes, with SERIALIZABLE |
+
+## Worked example
+
+The same account from the last lesson: balance 100, two withdrawals of 80. All output is from Postgres 18.7, with session B starting about 0.3 seconds after A.
+
+**Pessimistic.** A locks the row, pauses for a second, and withdraws. B asks for the same lock:
+
+```text
+-- session B
+select balance from accounts where id = 1 for update;
+ balance
+---------
+      20
+Time: 703.976 ms
+```
+
+B waited 0.7 seconds, until A committed, and then read 20, not 100. Its application code declines the withdrawal. The sequence:
+
+```mermaid
+sequenceDiagram
+    participant A as Withdrawal A
+    participant DB as Postgres
+    participant B as Withdrawal B
+    A->>DB: select ... for update
+    DB-->>A: 100 (row locked by A)
+    B->>DB: select ... for update
+    Note over B,DB: B waits for A's lock
+    A->>DB: update balance - 80, commit
+    DB-->>B: 20 (row locked by B)
+    B->>DB: rollback: insufficient funds
+```
+
+**Conditional write.** Both sessions run one statement. A's transaction stays open for a second after its update:
+
+```text
+-- session A
+update accounts set balance = balance - 80 where id = 1 and balance >= 80;
+UPDATE 1
+
+-- session B
+update accounts set balance = balance - 80 where id = 1 and balance >= 80;
+UPDATE 0
+Time: 673.611 ms
+```
+
+B waited for A, re-checked `balance >= 80` against the committed balance of 20, and changed nothing. The application turns `UPDATE 0` into "insufficient funds".
+
+**Optimistic, with a version.** Both sessions read `balance 100, version 1`. B writes first:
+
+```text
+-- session B
+update accounts set balance = 20, version = version + 1 where id = 1 and version = 1;
+UPDATE 1
+
+-- session A, a second later
+update accounts set balance = 20, version = version + 1 where id = 1 and version = 1;
+UPDATE 0
+```
+
+A matched no row, because the version is now 2. Correct code would re-read (balance 20, version 2) and decide again. The `SERIALIZABLE` variant behaves the same way, except that Postgres raises the error for you.
+
+<Java>
+
+<Callout type="warn" title="Where Spring hides the mechanism">
+
+`@Transactional` works through a proxy. Spring wraps your bean in an object that opens a transaction, calls your method, and commits. In the default proxy mode, only calls that come in **through the proxy** are intercepted. Call a `@Transactional` method from another method of the same class, and you call `this.method()` directly: no transaction starts. Each statement then runs in auto-commit mode, and a `FOR UPDATE` lock is released as soon as its own statement ends. Your code still says "lock, check, insert", and none of it is protected.
+
+```java
+public Receipt withdraw(long accountId, int amount) {
+    return doWithdraw(accountId, amount);      // this.doWithdraw: proxy bypassed
+}
+
+@Transactional
+public Receipt doWithdraw(long accountId, int amount) {
+    int balance = lockAndReadBalance(accountId);   // lock released immediately
+    ...
+}
+```
+
+To check, turn on `logging.level.org.springframework.transaction=TRACE`. You will see "Getting transaction for ..." only for calls that went through the proxy. Spring's default isolation is the database's default (Read Committed on Postgres), and its default propagation joins an existing transaction rather than starting a new one.
+
+</Callout>
+
+</Java>
+
+<Python>
+
+<Callout type="warn" title="Where Django hides the mechanism">
+
+Django runs in autocommit mode: outside `transaction.atomic()`, each statement is its own transaction. Evaluating a `select_for_update()` queryset in autocommit raises `TransactionManagementError`, so a missing transaction fails loudly. The quieter mistake is a transaction that **ends too early**. The lock lasts until the outermost `atomic` block exits and commits; anything after that line runs unprotected.
+
+```python
+def withdraw(account_id, amount):
+    with transaction.atomic():
+        acct = Account.objects.select_for_update().get(pk=account_id)
+    # block exited: committed, lock released
+    if acct.balance >= amount:          # decided on a stale read
+        acct.balance -= amount
+        acct.save()                     # autocommit, unprotected
+```
+
+Keep the read, the decision and the write inside one block. A nested `atomic` is a savepoint, not a separate transaction, so a lock taken inside it is still held until the outermost block commits. The conditional write needs no explicit transaction: `Account.objects.filter(pk=1, balance__gte=80).update(balance=F("balance") - 80)` is one `UPDATE`, and `update()` returns the number of rows matched, 1 or 0.
+
+</Callout>
+
+</Python>
+
+## How it fails in production
+
+**Lock queues and pool exhaustion.** A popular row locked by every request serialises them. If each transaction holds the lock for 5 ms, 1,000 simultaneous requests take about 5 seconds to drain, and every waiter holds a database connection while it waits.
+
+<Java>
+
+The pool (10 by default in HikariCP) empties, and unrelated endpoints start timing out. You see p99 latency climb on the hot endpoint, then `Connection is not available, request timed out` in the logs, and `pg_stat_activity` full of sessions in `Lock` wait events.
+
+</Java>
+
+<Python>
+
+The starter runs gunicorn with a fixed number of threads (`--workers 4 --threads 16`, so 64 requests at once), and every request waiting on the lock holds one of them, plus a database connection. Once all threads wait on the lock, unrelated endpoints queue behind them. You see p99 latency climb on the hot endpoint, then gunicorn's `WORKER TIMEOUT` once a request passes its 30-second default timeout, and `pg_stat_activity` full of sessions in `Lock` wait events.
+
+</Python>
+
+**Retry storms.** An optimistic design under heavy contention aborts most attempts. Each retry adds load, which causes more conflicts. You see `40001` errors or version mismatches rising faster than traffic, and throughput falling as load rises. Retries need a cap, and a short random delay so the losers do not collide again in lockstep.
+
+**Deadlocks from inconsistent lock order.** Transaction 1 locks row X then Y; transaction 2 locks Y then X. Postgres detects the cycle and aborts one with SQLSTATE `40P01`, `deadlock detected`. The fix is to always lock in the same order (for example, parent before child, or by ascending id), not to raise timeouts.
+
+## What interviewers probe
+
+- When would you choose optimistic concurrency over a row lock, and how would you know you chose wrong?
+
+<Java>
+
+- Your service uses `SELECT ... FOR UPDATE` inside `@Transactional` and still oversells. Name two possible causes.
+
+</Java>
+
+<Python>
+
+- Your service uses `select_for_update()` inside `transaction.atomic()` and still oversells. Name two possible causes.
+
+</Python>
+
+- What happens to the database connection pool when 500 requests wait on the same row lock?
+- How do you make a retry safe, and when should a request stop retrying?
+
+## Sources
+
+- PostgreSQL 18 documentation, [13.3 Explicit Locking](https://www.postgresql.org/docs/18/explicit-locking.html): row-level lock modes, "until the current transaction ends", and deadlocks.
+- PostgreSQL 18 documentation, [13.2 Transaction Isolation](https://www.postgresql.org/docs/18/transaction-iso.html): how a waiting `UPDATE` re-evaluates its `WHERE` clause under Read Committed, and Serializable's retry requirement.
+
+<Java>
+
+- Spring Framework reference, [Using @Transactional](https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/annotations.html): proxy mode and self-invocation.
+
+</Java>
+
+<Python>
+
+- Django documentation, [select_for_update()](https://docs.djangoproject.com/en/6.1/ref/models/querysets/#select-for-update) and [Database transactions](https://docs.djangoproject.com/en/6.1/topics/db/transactions/): locks held to the end of the transaction, `TransactionManagementError` in autocommit, nested blocks as savepoints.
+
+</Python>

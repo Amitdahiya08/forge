@@ -1,0 +1,4 @@
+description: A booking does not delete the cached availability, so reads show the old number of seats until the entry expires.
+stage: cached-availability
+expect: fail
+message_includes: "Immediately after a booking, GET /slots/{id} must show the new"

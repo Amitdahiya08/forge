@@ -1,0 +1,154 @@
+---
+title: Make bad data impossible
+summary: Constraints, time types and one composite index, and which layer should say no.
+minutes: 12
+---
+
+## Why it matters
+
+A field that "should never be empty" is empty eventually: a spreadsheet import, a script someone ran by hand, a second service written a year later. Once it is stored, every reader has to defend against it, and the bug report arrives far from the code that let it in. The schema is the one place every writer must pass through, so it is where "never" can be enforced. The API in front of it decides how politely the client is told.
+
+## The idea
+
+You already write `NOT NULL` and `PRIMARY KEY`. Treat the whole table definition the same way: as a list of statements that must be true of every row, enforced by Postgres on every insert and update, whoever sends them.
+
+**Check constraints** state a rule about a single row. `CHECK (seats > 0)` makes a zero-seat row impossible. Postgres evaluates the expression on every write and rejects the statement if it is false. The rule lives next to the data, so a script, a migration or a future service cannot get round it.
+
+**Types are constraints too.** The one that matters most in a booking system is time. Postgres has two timestamp types, and the names mislead:
+
+- `timestamp with time zone` (`timestamptz`) stores an **instant**. On input, Postgres converts the value to UTC using the offset you gave; on output, it shows it in the session's time zone. The original offset is not kept, but the instant is.
+- `timestamp` (without time zone) stores a **wall-clock reading**: a date and a time with no zone at all. If you give it an offset, it ignores the offset.
+
+An experience that starts at 09:00 UTC is an instant. Store it as `timestamptz`.
+
+<Java>
+
+Map it to `Instant` or `OffsetDateTime` in Java. `LocalDateTime` has the same problem as `timestamp`.
+
+</Java>
+
+<Python>
+
+In Django, a `DateTimeField` is stored as `timestamp with time zone` on Postgres, and with `USE_TZ = True` (on by default in new projects) Django works with **aware** `datetime` objects, which carry an offset. A **naive** `datetime`, one whose `tzinfo` is `None`, has the same problem as `timestamp`: if you save one, Django interprets it in the default time zone and only raises a `RuntimeWarning`. `datetime.fromisoformat` keeps the offset it is given, so check that the result is aware before you trust it.
+
+</Python>
+
+**Which layer says no.** Constraints protect the data, but they are a poor way to talk to clients.
+
+<Java>
+
+When an insert violates a constraint, the JDBC driver throws, and unless you map that exception, Spring answers `500 Internal Server Error`.
+
+</Java>
+
+<Python>
+
+When an insert violates a constraint, Django raises `django.db.IntegrityError`, and unless you catch it, Django answers `500 Internal Server Error`.
+
+</Python>
+
+A 500 tells the client "our fault, try again later". The truth is "your request is wrong, do not retry". So validate in the API and answer `400` with a reason, and keep the constraint as the last line of defence for every other writer. You state the rule twice, in two places that do different jobs.
+
+**Indexes follow the queries.** A table with one primary key can find a row by id and nothing else quickly. Look at the query your service will run most often and make sure an index serves it. A B-tree index on `(a, b)` is sorted by `a`, then by `b` within each `a`. So it serves `WHERE a = ?` and can also hand back rows already in `b` order, which means no sort step.
+
+## Worked example
+
+A meeting-room booking tool, run against the course's Postgres 18.7. The table:
+
+```sql
+create table rooms (
+  id         bigserial primary key,
+  name       text not null check (length(trim(name)) > 0),
+  seats      integer not null check (seats > 0),
+  opens_at   timestamptz not null
+);
+```
+
+Bad rows are refused, and the error names the rule that failed:
+
+```text
+insert into rooms (name, seats, opens_at) values ('Atlas', 0, '2031-03-02T09:00:00Z');
+ERROR:  new row for relation "rooms" violates check constraint "rooms_seats_check"
+DETAIL:  Failing row contains (1, Atlas, 0, 2031-03-02 09:00:00+00).
+
+insert into rooms (name, seats, opens_at) values ('   ', 8, '2031-03-02T09:00:00Z');
+ERROR:  new row for relation "rooms" violates check constraint "rooms_name_check"
+DETAIL:  Failing row contains (2,    , 8, 2031-03-02 09:00:00+00).
+```
+
+A valid row with an Indian Standard Time offset is stored as the instant 09:00 UTC:
+
+```text
+insert into rooms (name, seats, opens_at)
+values ('Atlas', 8, '2031-03-02T14:30:00+05:30') returning id, opens_at;
+ id |        opens_at
+----+------------------------
+  3 | 2031-03-02 09:00:00+00
+```
+
+The new row's id is 3, not 1. Each failed insert had already drawn a value from the sequence, and sequences never give values back. Ids have gaps, so never treat them as a count.
+
+Now change the session time zone. The `timestamptz` value is displayed differently, but it is still the same instant. A `timestamp` column given the same input just drops the offset:
+
+```text
+set time zone 'America/New_York';
+select opens_at from rooms;          -- timestamptz
+ 2031-03-02 04:00:00-05
+
+insert into rooms_naive values ('Atlas', '2031-03-02T14:30:00+05:30');
+select opens_at from rooms_naive;    -- timestamp without time zone
+ 2031-03-02 14:30:00
+```
+
+"14:30" with no zone could be 09:00 UTC or 19:30 UTC. That row can no longer say which.
+
+Finally, the index. With 200,000 rooms, listing one name's rooms in time order without an index reads the whole table:
+
+```text
+explain (analyze, costs off, timing off, summary off)
+select id, opens_at from rooms where name = 'Room 42' order by opens_at;
+ Sort (actual rows=400.00 loops=1)
+   Sort Key: opens_at
+   ->  Seq Scan on rooms (actual rows=400.00 loops=1)
+         Filter: (name = 'Room 42'::text)
+         Rows Removed by Filter: 199601
+         Buffers: shared hit=1471
+```
+
+After `create index rooms_name_opens on rooms (name, opens_at)`, the same query reads 404 pages instead of 1,471. The plan is a bitmap scan followed by a sort, not an ordered index scan. The 400 matching rows are spread over 400 different table pages, and the planner judged that fetching them in physical order and then sorting was cheaper. Ask for the first 10, as a paginated API would, and the index's order pays off. Postgres walks the index in `opens_at` order and stops after 10 rows, touching 13 pages:
+
+```text
+explain (analyze, costs off, timing off, summary off)
+select id, opens_at from rooms where name = 'Room 42' order by opens_at limit 10;
+ Limit (actual rows=10.00 loops=1)
+   Buffers: shared hit=13
+   ->  Index Scan using rooms_name_opens on rooms (actual rows=10.00 loops=1)
+         Index Cond: (name = 'Room 42'::text)
+```
+
+## How it fails in production
+
+**Constraint errors surface as 500s.** The symptom is a burst of 500s in the error rate, with `violates check constraint` in the logs, all from one client. Your alerting pages you for a client bug. Map validation failures to 400 in the API, and treat any constraint violation that still reaches the database as a bug in your validation.
+
+**Time zone drift.** Times are stored as `timestamp`, or handled in the application as values with no zone, and everything works while every server and developer is in one zone. Then a container runs in UTC, or the clocks change for daylight saving, and events appear shifted by hours. The symptom is "the 09:00 tour shows as 14:30" in one place but not another, or one hour of bookings missing twice a year. The fix needs a data migration, because the stored values never had a zone and you must now guess which one they meant.
+
+**The query that outgrew its plan.** A list endpoint is fast in development with 50 rows and slow with 5 million. `EXPLAIN` shows `Seq Scan` with a large `Rows Removed by Filter`, and the database's CPU and page reads climb with traffic, not with results returned. An index whose leading columns match the `WHERE` clause, and whose next column matches the `ORDER BY`, fixes it.
+
+## What interviewers probe
+
+- If the API already validates input, why also put constraints in the database? What happens when they disagree?
+- When would you store a wall-clock time without a zone on purpose?
+- You have an index on `(experience_name, starts_at)`. Which of these does it help: filtering by name; by name and a time range; by a time range alone?
+- Why might the planner ignore an index you just created?
+
+## Sources
+
+- PostgreSQL 18 documentation, [5.5 Constraints](https://www.postgresql.org/docs/18/ddl-constraints.html): check, not-null and unique constraints.
+- PostgreSQL 18 documentation, [8.5 Date/Time Types](https://www.postgresql.org/docs/18/datatype-datetime.html): "the value is stored internally as UTC, and the originally stated or assumed time zone is not retained".
+- PostgreSQL 18 documentation, [11.3 Multicolumn Indexes](https://www.postgresql.org/docs/18/indexes-multicolumn.html) and [11.4 Indexes and ORDER BY](https://www.postgresql.org/docs/18/indexes-ordering.html), including the `ORDER BY ... LIMIT n` special case.
+
+<Python>
+
+- Django documentation, [Time zones](https://docs.djangoproject.com/en/6.1/topics/i18n/timezones/): aware and naive datetimes, the naive-datetime warning, and `timestamp with time zone` on PostgreSQL.
+
+</Python>

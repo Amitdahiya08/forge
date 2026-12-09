@@ -1,0 +1,66 @@
+cards:
+  - slug: lazy-vs-sweeper-expiry
+    type: what_breaks
+    front: >-
+      Holds are freed by a job that runs every 60 s and deletes expired holds. A slot's last hold
+      expires at 18:00:05. What does a customer see at 18:00:30, and how do you avoid it?
+    back: >-
+      "Sold out": the hold still exists until the job runs at about 18:01, so the seat counts as taken.
+      Count holds with `expires_at > now()` at read and decision time; the job then only tidies up.
+
+      Why: correctness should not depend on how often a background job runs.
+  - slug: double-confirm
+    track: java-spring
+    type: spot_bug
+    front: |-
+      ```java
+      Hold h = holds.find(id);                 // no lock
+      if (h.confirmedAt() != null) throw conflict();
+      holds.markConfirmed(id);
+      bookings.insert(h.slotId(), h.userId());
+      ```
+      A customer double-clicks "Pay". What can happen?
+    back: >-
+      Both requests read `confirmedAt == null` before either writes, so both insert a booking: two
+      bookings, and a double charge later. Lock the hold row, or make the write conditional
+      (`update ... where confirmed_at is null` and check the row count).
+
+      Why: check-then-act on shared state needs the check and the act to be atomic.
+  - slug: double-confirm-django
+    track: python-django
+    type: spot_bug
+    front: |-
+      ```python
+      h = Hold.objects.get(pk=hold_id)          # no lock
+      if h.confirmed_at is not None:
+          raise Conflict()
+      Hold.objects.filter(pk=hold_id).update(confirmed_at=timezone.now())
+      Booking.objects.create(slot_id=h.slot_id, user_id=h.user_id)
+      ```
+      A customer double-clicks "Pay". What can happen?
+    back: >-
+      Both requests read `confirmed_at is None` before either writes, so both insert a booking: two
+      bookings, and a double charge later. Lock the hold with `select_for_update()` inside `atomic()`,
+      or make the write conditional (`filter(pk=hold_id, confirmed_at__isnull=True).update(...)`) and
+      go on only if it returns 1.
+
+      Why: check-then-act on shared state needs the check and the act to be atomic.
+  - slug: expiry-vs-confirm-race
+    type: short
+    front: >-
+      A hold expires at T. At T−1 ms a confirm checks "not expired" and proceeds. At T+1 ms a booking
+      from someone else counts the seat as free. Both commit. What prevents this?
+    back: >-
+      Make confirm and booking serialise on the same thing, for example both lock the slot row. Then
+      whichever runs second sees the other's result (confirmed booking, or the expired check failing).
+
+      Why: two decisions about the same seat must not be made from independent snapshots.
+  - slug: 410-vs-409
+    type: short
+    front: >-
+      Why answer `410 Gone` for confirming an expired hold rather than `409 Conflict` or `404 Not Found`?
+    back: >-
+      410 tells the client the hold existed but is permanently over, so it should start a new hold.
+      409 suggests retrying may work; 404 suggests a wrong id.
+
+      Why: distinct status codes let clients react correctly without parsing messages.

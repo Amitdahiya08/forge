@@ -1,0 +1,18 @@
+node_modules/
+data/
+dist/
+.env
+.env.*
+!.env.example
+*.log
+target/
+.DS_Store
+*.tsbuildinfo
+# Python track (learner workspaces and gate builds)
+.venv/
+__pycache__/
+*.pyc
+# Personal agent settings
+.claude/settings.local.json
+# Stray shell output
+a.out

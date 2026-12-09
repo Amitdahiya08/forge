@@ -1,0 +1,4 @@
+description: Seats taken counts every unconfirmed hold, expired or not, so an expired hold keeps its seat forever.
+stage: holds-with-expiry
+expect: fail
+message_includes: "A hold that has expired must free its seat"

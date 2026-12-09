@@ -1,0 +1,4 @@
+description: Database timeouts are not mapped, so a hung database produces 500 Internal Server Error instead of 503.
+stage: pool-and-timeouts
+expect: fail
+message_includes: "should answer 503 within 3 s. It answered 500"

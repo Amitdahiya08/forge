@@ -1,0 +1,40 @@
+## Scenario
+
+The mobile app retries a booking when the network drops, and so do partners' integrations. Last month a customer on a train tapped "Book" once and got three bookings: the first two requests reached Slot, their responses were lost in a tunnel, and the app tried again. Support can refund, but the seats those duplicates took were sold out for everyone else. Make booking safe to retry.
+
+## Contract
+
+Everything from the previous stages still holds, plus:
+
+`POST /slots/{id}/bookings` accepts an optional header **`Idempotency-Key`** (any string of 1 to 255 characters, chosen by the client, usually a UUID).
+
+| Case | Response |
+|---|---|
+| A key not seen before | Processed as usual; the response is remembered against the key |
+| The same key again, same slot and same `userId` | The **same status and body** as the first response (for a `201`, the same booking `id`). No new booking is made |
+| The same key again with a different slot or `userId` | `422` |
+| Several requests with the same new key at the same moment | Exactly **one** booking is made. Each response is either `201` with that booking, or `409` meaning "a request with this key is in progress, retry" |
+| No `Idempotency-Key` header | As before: every request is a new booking |
+
+Keys are global (not per user) and must be remembered for at least 24 hours. A replay must not count as a new booking anywhere: `remaining` and `GET /slots/{id}/bookings` only see the original.
+
+## Not specified
+
+- Where and how you store keys and remembered responses.
+- Whether a remembered `409 full` or `404` is replayed as is. The tests only replay successful bookings.
+- Whether in-flight duplicates wait for the first request or get `409`.
+
+## Done when
+
+The test runs **5 times**, and every run must pass:
+
+- A booking with a new key returns `201`; repeating it returns `201` with the same booking `id`, and `remaining` and the bookings list still show one booking.
+- Reusing the key for a different `userId`, or for a different slot, returns `422`.
+- Ten requests with the same new key at the same moment create exactly one booking, and every response is `201` (with that booking's `id`) or `409`.
+- Two different keys for the same user create two bookings.
+
+## Think about
+
+- Your service saves the booking, then crashes before it saves the response for the key. What does the retry do?
+- Two requests with the same key arrive together. Both look the key up and find nothing. Then what?
+- Why must a different request with a reused key be refused rather than processed?

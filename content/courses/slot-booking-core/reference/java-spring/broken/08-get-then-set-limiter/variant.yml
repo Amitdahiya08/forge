@@ -1,0 +1,5 @@
+description: The limiter reads the user's count, compares, then writes it back in separate Redis calls, so simultaneous requests all see room.
+stage: hold-rate-limit
+expect: fail
+runs: 3
+message_includes: "The limiter let more than the burst through"

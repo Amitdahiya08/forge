@@ -1,0 +1,32 @@
+{
+  "name": "forge",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/shared",
+    "packages/testkit",
+    "packages/runner",
+    "packages/cli",
+    "apps/server",
+    "apps/web"
+  ],
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "dev": "concurrently -k -n server,web -c blue,magenta \"npm run dev -w @forge/server\" \"npm run dev -w @forge/web\"",
+    "build": "npm run build -w @forge/web",
+    "start": "npm run build && npm run start -w @forge/server",
+    "typecheck": "for p in packages/shared packages/testkit packages/runner packages/cli apps/server apps/web content scripts; do echo \"== $p\"; tsc --noEmit -p $p || exit 1; done",
+    "test": "vitest run",
+    "db:generate": "npm run db:generate -w @forge/server",
+    "content:check": "tsx scripts/content-check.ts",
+    "gate": "tsx scripts/release-gate.ts",
+    "link-cli": "npm link -w @forge/cli"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.0",
+    "concurrently": "^10.0.7",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.1"
+  }
+}

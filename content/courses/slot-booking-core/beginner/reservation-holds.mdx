@@ -1,0 +1,24 @@
+## Why this chapter
+
+Paying takes time. A customer who is typing a card number should not lose the seat to someone else, but a customer who walks away should not keep it all evening either. This chapter adds a seat reservation that ends on its own.
+
+## What you will build
+
+Your service places a hold on a seat for a limited time, set by `HOLD_TTL_SECONDS` (`2` in tests). A live hold takes a seat. The customer can confirm it into a booking; after it expires its seat is free again and confirming answers `410`. The brief lists both new endpoints and every status code.
+
+## Steps
+
+1. Read the lesson's "The idea" section: the three rules, and lazy versus active expiry.
+2. Write down, in one sentence, what "seats taken" means now that holds exist. Every endpoint that decides about seats must use that same sentence.
+3. Write `POST /slots/{id}/holds`. Return `expiresAt` from the hold duration, with a default such as `600` when the variable is not set.
+4. Update `remaining` and the booking endpoint so live holds count as taken. Run the tests.
+5. Write `POST /holds/{id}/confirm`. Check what it checks, and whether two confirms arriving together could both pass. Keep the protection you built in the last stage.
+6. Run the tests several times. The expiry cases wait for real seconds, so a run takes longer.
+
+## Words you will meet
+
+**hold**: a seat reserved for one customer until a set time.
+**lease**: the general name for a claim that expires on its own.
+**TTL**: time to live, how long something lasts before it expires.
+**expiry**: the moment a hold stops counting.
+**clock skew**: two machines disagreeing about the current time.

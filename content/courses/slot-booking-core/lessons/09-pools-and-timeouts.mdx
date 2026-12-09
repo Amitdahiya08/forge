@@ -1,0 +1,327 @@
+---
+title: Connection pools and the timeouts that actually fire
+summary: "What a connection pool does with your connections, why a small pool is usually enough, and which timeout still works when the database stops answering."
+minutes: 14
+---
+
+## Why it matters
+
+Picture a service whose database host drops off the network without closing its sockets: a crashed virtual machine, a failed-over load balancer, a firewall rule that silently discards packets. Nothing returns an error. Every request thread that touches the database waits, holding its pooled connection, and the next requests wait for those. Within seconds every endpoint is stuck, even ones that never needed the database: the web server is out of threads. The fix is not more capacity. It is knowing which timeout bounds each kind of wait, and setting the ones that still fire when the other side is silent.
+
+## The idea
+
+Opening a PostgreSQL connection costs a TCP handshake, authentication and a new server process. A **connection pool** opens a few connections once and lends them out, one transaction at a time; giving one back keeps its socket open.
+
+<Java>
+
+Spring Boot's JDBC starter brings in HikariCP: `getConnection()` borrows, `close()` gives back, and `maximumPoolSize` defaults to **10**.
+
+</Java>
+
+<Python>
+
+Django alone opens one connection per thread and closes it after each request. With `"pool"` in `DATABASES["default"]["OPTIONS"]` it borrows from psycopg_pool instead (`min_size` and `max_size` default to **4**). Each gunicorn worker process has its own pool: Postgres sees workers × `max_size`.
+
+</Python>
+
+A small pool sounds risky, but a connection is only busy while a query or transaction runs. **Little's law** says the average number of busy connections equals throughput times the time each request holds one:
+
+> connections in use ≈ requests per second × seconds each request holds a connection
+
+At 400 requests a second holding a connection for 15 ms, you use about 6. HikariCP's README warns that more connections than the database can run in parallel make things slower. The danger runs the other way: if queries slow to 150 ms, 400 requests a second need 60 connections, and ten serve at most 66 a second. The rest **queue** in the pool. Five timeouts guard different waits:
+
+<Java>
+
+| Timeout | Set in | Bounds | Default |
+|---|---|---|---|
+| `connectionTimeout` | Hikari | Waiting for a pooled connection | 30 s |
+| `connectTimeout` | PostgreSQL JDBC URL | TCP connect to the server | 10 s |
+| `socketTimeout` | PostgreSQL JDBC URL | Waiting for any bytes from the server | 0 (forever) |
+| `statement_timeout` | PostgreSQL session | Running one statement on the server | 0 (off) |
+| `lock_timeout` | PostgreSQL session | Waiting for one lock on the server | 0 (off) |
+
+</Java>
+
+<Python>
+
+| Timeout | Set in | Bounds | Default |
+|---|---|---|---|
+| `timeout` | psycopg_pool | Waiting for a pooled connection (`PoolTimeout`) | 30 s |
+| `connect_timeout` | Connection string | Opening a connection | 130 s in psycopg (libpq alone: forever) |
+| none | libpq | Waiting for any bytes from the server | no setting |
+| `statement_timeout` | PostgreSQL session | Running one statement on the server | 0 (off) |
+| `lock_timeout` | PostgreSQL session | Waiting for one lock on the server | 0 (off) |
+
+</Python>
+
+```mermaid
+flowchart LR
+    T[Request thread] -->|"borrow, pool timeout"| P[Pool]
+    P -->|"query bytes, client read timeout"| N[Network]
+    N -->|"query arrives"| S[Postgres backend]
+    S -->|"statement_timeout, lock_timeout"| S
+    S -->|"result rows"| N
+```
+
+The two server-side timeouts start counting when a command **arrives at the server**, as PostgreSQL's documentation says. If packets are being dropped, the query never arrives and nothing on the server is counting.
+
+<Java>
+
+JDBC's `setQueryTimeout` does not help: the driver cancels over a second connection, across the same broken network. Only the client-side timers fire: `socketTimeout` for a connection in use, `connectionTimeout` for a request waiting on the pool.
+
+</Java>
+
+<Python>
+
+psycopg's `cancel_safe()` sends its cancel over a second connection, across the same broken network. libpq has **no read timeout** (`tcp_user_timeout` is Linux-only, and keepalives never fire while a proxy keeps TCP alive), so only the pool's `timeout` fires. For a connection in use, build the deadline yourself: a watchdog that shuts down the socket of a call that has not returned, so the blocked read sees end-of-file.
+
+</Python>
+
+## Worked example
+
+<Java>
+
+Run against PostgreSQL 18.7 in Docker, PostgreSQL JDBC 42.7.14, HikariCP 7.1.0, JDK 25.
+
+**Pool exhaustion.** Ten threads hold connections in `select pg_sleep(2)`; an eleventh asks with `connectionTimeout` 500 ms:
+
+```text
+default maximumPoolSize = 10, connectionTimeout = 30000 ms
+pool started, maximumPoolSize = 10
+11th caller failed after 511 ms: HikariPool-1 - Connection is not available, request timed out after 506ms (total=10, active=10, idle=0, waiting=0)
+  java.sql.SQLTransientConnectionException
+after the slow queries finished: got a connection in 0 ms
+```
+
+`active=10, idle=0` says "the pool is the bottleneck", not "the database is down".
+
+</Java>
+
+<Python>
+
+Run against PostgreSQL 18.7 in Docker, psycopg 3.3.10, psycopg_pool 3.3.4, Python 3.13.
+
+**Pool exhaustion.** Ten threads hold connections in `select pg_sleep(2)`; an eleventh asks with `timeout=0.5`:
+
+```text
+defaults: min_size = 4, max_size = 4, timeout = 30.0 s
+pool started, max_size = 10
+11th caller failed after 507 ms: psycopg_pool.PoolTimeout: couldn't get a connection after 0.50 sec
+  pool_size=10 pool_available=0 requests_waiting=0
+after the slow queries finished: got a connection in 0 ms
+```
+
+`pool_available=0` (from `pool.get_stats()`) says "the pool is the bottleneck", not "the database is down".
+
+</Python>
+
+**Server-side timeouts**, in `psql` connected directly:
+
+```text
+set statement_timeout = '1s';
+select pg_sleep(5);
+ERROR:  canceling statement due to statement timeout
+Time: 1006.266 ms (00:01.006)
+
+-- another session holds an update on rooms id 1 for 4 s
+set lock_timeout = '500ms';
+update rooms set name = 'Linus' where id = 1;
+ERROR:  canceling statement due to lock timeout
+CONTEXT:  while updating tuple (0,1) in relation "rooms"
+Time: 511.685 ms
+```
+
+**A silent network.** Next, a Toxiproxy in front of Postgres swallows everything the client sends:
+
+```bash
+curl -s -X POST localhost:55702/proxies/pg/toxics \
+  -d '{"name":"blackhole","type":"timeout","stream":"upstream","attributes":{"timeout":0}}'
+```
+
+Each program runs `select 1` with one timeout and gives up after 20 seconds.
+
+<Java>
+
+```text
+statement_timeout: still waiting after 20004 ms, giving up
+queryTimeout: still waiting after 20007 ms, giving up
+socketTimeout: failed after 3024 ms: An I/O error occurred while sending to the backend.
+  SQLState 08006
+  caused by: java.net.SocketTimeoutException: Read timed out
+```
+
+The runs set `options=-c%20statement_timeout=1000`, `setQueryTimeout(2)` and `socketTimeout=3`. `pg_stat_activity` showed the first session `idle`: the server never saw `select 1`. With 1.5 s of `latency` instead (slow, not dead), `socketTimeout=3` returned the row after 1,515 ms.
+
+</Java>
+
+<Python>
+
+```text
+statement_timeout: still waiting after 20005 ms, giving up
+  cancel_safe failed after 3002 ms: CancellationTimeout: cancellation timeout expired
+cancel_safe: still waiting after 20010 ms, giving up
+deadline: failed after 3007 ms: psycopg.OperationalError: consuming input failed: server closed the connection unexpectedly
+deadline, slow network: returned its row after 1505 ms
+```
+
+The runs set `options='-c statement_timeout=1000'`, called `cancel_safe(timeout=3)` after 2 s, and ran a 3-second timer that shuts down the socket. The last used 1.5 s of `latency`: slow, not dead.
+
+</Python>
+
+**Failing fast and recovering.** A pool through the proxy runs `select 1` every second while the blackhole comes and goes.
+
+<Java>
+
+`connectTimeout=2&socketTimeout=3` in the URL, `maximumPoolSize` 2, `connectionTimeout` 1,000 ms:
+
+```text
+17:33:57     2 ms  ok
+17:33:58 blackhole on
+17:33:59  1013 ms  HikariPool-1 - Connection is not available, request timed out after 1009ms (total=0, active=0, idle=0, waiting=0)
+17:34:01  1004 ms  HikariPool-1 - Connection is not available, request timed out after 1004ms (total=0, active=0, idle=0, waiting=0)
+17:34:03  1004 ms  HikariPool-1 - Connection is not available, request timed out after 1004ms (total=0, active=0, idle=0, waiting=0)
+17:34:05  1002 ms  HikariPool-1 - Connection is not available, request timed out after 1002ms (total=0, active=0, idle=0, waiting=0)
+17:34:07 blackhole off
+17:34:07   596 ms  ok
+17:34:08     4 ms  ok
+```
+
+With only `connectionTimeout` set, every failure took 5 seconds:
+
+```text
+17:33:26  5009 ms  HikariPool-1 - Connection is not available, request timed out after 5004ms (total=1, active=0, idle=1, waiting=0)
+```
+
+Hikari tests an idle connection before lending it, bounded by `validationTimeout` (default 5 s; it must be less than `connectionTimeout`). 500 ms gave the failures above.
+
+</Java>
+
+<Python>
+
+`connect_timeout=2`, `min_size=2`, `timeout=1.0`, and a 1.5-second socket-shutdown deadline on each query:
+
+```text
+13:46:41     3 ms  ok
+13:46:42     7 ms  ok
+13:46:43 blackhole on
+13:46:45  1508 ms  OperationalError: consuming input failed: server closed the connection unexpectedly
+13:46:46  1506 ms  OperationalError: consuming input failed: server closed the connection unexpectedly
+13:46:47  1010 ms  PoolTimeout: couldn't get a connection after 1.00 sec
+13:46:49  1008 ms  PoolTimeout: couldn't get a connection after 1.00 sec
+13:46:50  1010 ms  PoolTimeout: couldn't get a connection after 1.00 sec
+13:46:51  1005 ms  PoolTimeout: couldn't get a connection after 1.00 sec
+13:46:52  1006 ms  PoolTimeout: couldn't get a connection after 1.00 sec
+13:46:53  1004 ms  PoolTimeout: couldn't get a connection after 1.00 sec
+13:46:53 blackhole off
+13:46:53   783 ms  ok
+13:46:53     3 ms  ok
+13:46:54     6 ms  ok
+```
+
+With the pool option `check=ConnectionPool.check_connection` added, the first call after "blackhole on" was still waiting 25 seconds later: the check is a query, and the pool's `timeout` does not bound it.
+
+</Python>
+
+Each call failed within two seconds, and the pool recovered without a restart. That is fail-fast: a quick error the client can retry, such as an HTTP 503.
+
+<Java>
+
+<Callout type="warn" title="Where Spring Boot puts these settings">
+
+Spring Boot passes `spring.datasource.hikari.*` to Hikari ([SQL Databases](https://docs.spring.io/spring-boot/reference/data/sql.html)): `connection-timeout` and `validation-timeout`, in milliseconds. The driver's `connectTimeout` and `socketTimeout` are in **seconds**, in the JDBC URL. Set nothing and you get a 30-second pool wait and a socket read that never times out.
+
+</Callout>
+
+</Java>
+
+<Python>
+
+<Callout type="warn" title="Where Django puts these settings">
+
+`connect_timeout` and `"pool"` (`ConnectionPool` arguments) go in `DATABASES["default"]["OPTIONS"]`. For a read deadline, `connection.execute_wrapper()` runs your code around every query; a backend subclass also reaches `commit()` and `rollback()`. Add them up: after a failed rollback in `transaction.atomic()` Django reconnects, so a request can wait the read deadline **plus** the pool timeout. Give each request one budget and cap every wait by what is left of it.
+
+</Callout>
+
+</Python>
+
+## How it fails in production
+
+**A slow database becomes an outage.** Queries go from 10 ms to 200 ms during a vacuum or a bad plan. The pool needs twenty times the connections, requests queue, and with a 30-second pool wait the web server's threads fill with waiters.
+
+<Java>
+
+You see `Connection is not available ... waiting=N` with a large `N`.
+
+</Java>
+
+<Python>
+
+You see `PoolTimeout` and a climbing `requests_waiting`.
+
+</Python>
+
+**A blackholed connection hangs forever.** A request whose packets are lost waits on a socket read with no limit. `statement_timeout` is set, so everyone assumes it is covered.
+
+<Java>
+
+`socketTimeout` defaults to 0. A thread dump shows threads parked in a socket read.
+
+</Java>
+
+<Python>
+
+Without a deadline of your own, every gunicorn thread that touched the database waits.
+
+</Python>
+
+**A read timeout shorter than a legitimate query.** A 3-second limit kills a 10-second report, which looks like a network fault on one endpoint. Use `statement_timeout` for slow queries, and a client timeout above your slowest statement for a dead network.
+
+<Java>
+
+The driver closes the connection with SQLSTATE `08006`.
+
+</Java>
+
+<Python>
+
+The cut surfaces as `OperationalError: ... server closed the connection unexpectedly`.
+
+</Python>
+
+## What interviewers probe
+
+- Your service uses a pool of 10. Throughput is 500 requests a second. When is 10 enough, and what number tells you it is not?
+- Why might you set the pool wait to one second when the default is thirty?
+- After the database comes back, does your service recover on its own, and what would stop it?
+
+<Java>
+
+- The database host's network is cut without resetting connections. Which of `statement_timeout`, `setQueryTimeout`, `socketTimeout` and `connectionTimeout` fire, and why?
+
+</Java>
+
+<Python>
+
+- The database host's network is cut without resetting connections. Which of `statement_timeout`, `cancel_safe()`, `connect_timeout` and the pool's `timeout` fire, and what do you add?
+
+</Python>
+
+## Sources
+
+- PostgreSQL 18, [Client Connection Defaults](https://www.postgresql.org/docs/18/runtime-config-client.html): `statement_timeout` is "measured from the time a command arrives at the server".
+- [HikariCP README](https://github.com/brettwooldridge/HikariCP): too many connections hurt performance.
+
+<Java>
+
+- The same README: `connectionTimeout` (30000 ms), `maximumPoolSize` (10), `validationTimeout` (5000, less than `connectionTimeout`).
+- PostgreSQL JDBC, [connection parameters](https://jdbc.postgresql.org/documentation/use/): `connectTimeout`, `socketTimeout` (0, in seconds), and `cancelSignalTimeout` ("cancel message can itself get stuck").
+
+</Java>
+
+<Python>
+
+- psycopg, [Connection pools](https://www.psycopg.org/psycopg3/docs/api/pool.html): `min_size` (4), `timeout` (30 s), `check`, `PoolTimeout`.
+- PostgreSQL 18, [libpq parameters](https://www.postgresql.org/docs/18/libpq-connect.html): `connect_timeout` ("Zero ... means wait indefinitely"), `tcp_user_timeout`.
+- Django, [connection pool](https://docs.djangoproject.com/en/6.1/ref/databases/#connection-pool) and [database instrumentation](https://docs.djangoproject.com/en/6.1/topics/db/instrumentation/).
+
+</Python>

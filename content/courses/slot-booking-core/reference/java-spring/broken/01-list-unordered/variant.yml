@@ -1,0 +1,4 @@
+description: GET /slots?experienceName= returns slots in insertion (id) order, not by startsAt.
+stage: slots-crud
+expect: fail
+message_includes: "should list the slots earliest \"startsAt\" first"

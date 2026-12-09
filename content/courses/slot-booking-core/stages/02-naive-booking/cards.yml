@@ -1,0 +1,47 @@
+cards:
+  - slug: read-then-write-race
+    type: what_breaks
+    front: >-
+      Two requests run `select count(*) from bookings where slot_id = 7` under READ COMMITTED,
+      both see 4 on a 5-seat slot, and both insert. What is the result, and why did the transaction
+      not stop it?
+    back: >-
+      Six bookings on five seats. Each transaction saw a consistent snapshot in which a seat was
+      free, and neither wrote anything the other's check read.
+
+      Why: a transaction is atomic and isolated per statement here; it does not make "check, then act" atomic.
+  - slug: transaction-is-not-a-lock
+    track: java-spring
+    type: short
+    front: >-
+      "I wrapped the booking in `@Transactional`, so concurrent bookings can't oversell." What is
+      missing from this reasoning?
+    back: >-
+      A transaction guarantees all-or-nothing and that you do not see uncommitted data. At the default
+      isolation (READ COMMITTED) it does not stop another transaction from reading the same count and
+      inserting too.
+
+      Why: isolation level, not the presence of a transaction, decides which anomalies are possible.
+  - slug: atomic-is-not-a-lock
+    track: python-django
+    type: short
+    front: >-
+      "I wrapped the booking in `transaction.atomic()`, so concurrent bookings can't oversell." What is
+      missing from this reasoning?
+    back: >-
+      A transaction guarantees all-or-nothing and that you do not see uncommitted data. At Django's
+      default isolation on Postgres (READ COMMITTED) it does not stop another transaction from reading
+      the same count and inserting too.
+
+      Why: isolation level, not the presence of a transaction, decides which anomalies are possible.
+  - slug: remaining-as-count
+    type: short
+    front: >-
+      You compute `remaining` as `capacity - count(bookings)` on every read. Name one advantage over
+      storing a `remaining` counter column, and one cost.
+    back: >-
+      Advantage: it cannot drift from the bookings, as there is one source of truth. Cost: every read
+      counts rows; on a busy slot that is more work than reading one column (an index on
+      bookings.slot_id keeps it cheap).
+
+      Why: derived values trade read cost for consistency.

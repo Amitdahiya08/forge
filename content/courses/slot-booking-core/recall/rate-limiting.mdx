@@ -1,0 +1,28 @@
+---
+gist: A rate limiter is a concurrency problem first. Pick the algorithm that matches the policy, make the decision one atomic step in Redis, and refuse with `429` and an honest `Retry-After`.
+---
+
+## Remember
+
+- Fixed window: one counter per caller per window. It is cheap, but allows a boundary burst: with 5 per minute, 5 at 12:00:59 plus 5 at 12:01:00 gives 10 in one second.
+- Sliding window log: a sorted set of timestamps. It is exact, but memory grows with the limit.
+- Sliding window counter: `current + previous × fraction still inside`. It uses two integers and is an approximation.
+- Token bucket: `capacity` tokens refilled at `rate`. Store the token count and last update time, and add `elapsed × rate` on each request. It maps onto "a burst of 10, then 2 per second" and gives `Retry-After` directly.
+- Atomic fixed window: `INCR` first, then compare the returned value. Set the TTL once with `EXPIRE key 60 NX`, and wrap both in `MULTI`/`EXEC` or a script.
+- Read-compute-write algorithms go in a Lua script run with `EVAL`. Redis runs scripts atomically. Use Redis's `TIME` so instances with drifting clocks agree.
+- `429 Too Many Requests` with `Retry-After` as whole seconds, rounded up. A refused request must not consume allowance.
+
+## Interview focus
+
+<Interview>
+- `GET`, compare, `INCR` fails because twenty concurrent requests all read 4 and all pass (measured: 19 of 20 allowed with a limit of 5). Fix it with `INCR`-then-compare, or a Lua script.
+- Why `MULTI`/`EXEC` cannot do a token bucket: queued commands run only at `EXEC`, so the `HMGET` result cannot feed the `HSET`. Reading before `MULTI` reopens the race.
+- In-memory versus Redis: four instances with a bucket of 5 each allow a burst of 20, and the limit changes as you scale. A shared limiter costs a round trip and a dependency. Decide in advance whether to fail open (fairness limits) or fail closed (protecting something expensive).
+</Interview>
+
+## Traps
+
+- `INCR` succeeded and `EXPIRE` never ran, so `TTL` returns `-1` and the user is locked out for hours.
+- `EXPIRE` on every request: a steady caller's window never ends.
+- A sliding log run as three separate commands races like the counter.
+- `Retry-After` rounded down (1.45 s sent as 1) invites a retry that is refused again.

@@ -1,0 +1,4 @@
+description: Every request that misses the cache rebuilds the entry itself, so a burst of misses all query Postgres.
+stage: cached-availability
+expect: fail
+message_includes: "a cache stampede"

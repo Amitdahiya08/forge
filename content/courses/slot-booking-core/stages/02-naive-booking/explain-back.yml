@@ -1,0 +1,11 @@
+questions:
+  - question: >-
+      Your booking code checks seats and inserts inside one transaction, yet the concurrency note
+      showed more bookings than seats. Explain step by step how two requests produced that.
+    rubric:
+      - Both transactions read the count before either inserted (or committed)
+      - Under READ COMMITTED each statement sees data committed before it started, so neither saw the other's insert
+      - Both decided a seat was free and both inserted; nothing in the database made the second wait or fail
+      - The fix must make the check and the write conflict, for example by locking, a conditional write, or a stronger isolation level with retry
+    misconception: >-
+      "The transaction should have prevented it": atomicity is not mutual exclusion.

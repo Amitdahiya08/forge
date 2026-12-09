@@ -1,0 +1,35 @@
+## Scenario
+
+Tickets for a sold-out sunset sail are being resold at three times the price. Logs show a handful of accounts placing hundreds of holds a minute: each hold takes a seat for its lifetime, so a script can keep a slot "full" while real customers are turned away, then release seats to its own buyers. Limit how fast one user can place holds, without slowing anyone who books normally.
+
+## Contract
+
+Everything from the previous stages still holds, plus a limit on **`POST /slots/{id}/holds`**, per `userId`:
+
+- A user may place a **burst of at most 5** holds at once.
+- After that, the user regains capacity at a rate of **at least one hold every 2 seconds** (you may allow more, up to one per second).
+- A request over the limit gets **`429`** with a **`Retry-After`** header: a whole number of seconds from 1 to 10 after which a request will be accepted. It places no hold and takes no seat.
+- The limit is correct when requests arrive at the same moment: a burst of 12 simultaneous requests places exactly 5 holds.
+- One user's limit never affects another user. Other endpoints are not limited.
+- Keep the limiter's state in Redis, so that several copies of the service share one limit.
+
+## Not specified
+
+- The algorithm (token bucket, sliding window, or another that meets the rules above).
+- Whether requests that fail for other reasons (`409`, `404`) count against the limit.
+- Key names and expiry in Redis.
+
+## Done when
+
+The test runs **3 times**, and every run must pass:
+
+- 12 simultaneous hold requests from one user on a 50-seat slot: exactly 5 return `201` and 7 return `429`, each `429` with a valid `Retry-After`.
+- Another user can place a hold immediately.
+- After waiting the shortest `Retry-After` it was given, the first user can place a hold again.
+- `remaining` counts only the holds that were placed.
+
+## Think about
+
+- Your limiter reads the user's count from Redis, decides, then writes the new count. What do 12 simultaneous requests see?
+- With a fixed one-minute window, how many requests can a user make in two seconds around the minute boundary?
+- What value of `Retry-After` is honest for your algorithm, and what happens if it is too small?

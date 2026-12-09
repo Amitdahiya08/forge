@@ -1,0 +1,12 @@
+questions:
+  - question: >-
+      Your API validates input and your database also has CHECK and NOT NULL constraints. Why keep
+      both, and what does each one protect against?
+    rubric:
+      - API validation gives the client a precise 4xx it can act on, before any work is done
+      - Database constraints protect the data from every writer (other services, scripts, a future bug), not only this endpoint
+      - Constraint violations that reach the client unmapped appear as 500s, which wrongly signal a server fault
+      - The two can drift, so the database is the last line of defence and the API is the first
+    misconception: >-
+      "The database constraint is enough": it protects the data but gives clients a 500 and an
+      unhelpful message.

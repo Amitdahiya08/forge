@@ -1,0 +1,41 @@
+direction: >-
+  Make the database hang (or imagine it) and follow one request: where does its thread wait, and what
+  would ever make it stop waiting? Check the defaults of every timeout between your controller and the
+  database socket.
+approach: >-
+  There are several different timeouts: how long a request waits for a pooled connection (HikariCP
+  connectionTimeout), how long opening a connection may take (driver connectTimeout), and how long a
+  read on an open connection may block (driver socketTimeout). Server-side timeouts cannot help when the
+  server never sees the query. Set them so a hang fails in well under 3 s, but a 300 ms database with a
+  short queue still succeeds, and map the resulting exceptions to 503.
+pseudocode: |-
+  pool: maximumPoolSize sized for the load (10 is fine), connectionTimeout ~2.5 s
+  driver: connectTimeout ~2 s, socketTimeout ~2 s (add them to the JDBC URL or datasource properties)
+  error handling: data-access exceptions caused by timeouts or unavailable connections -> 503
+  recovery: nothing special; the pool discards broken connections and opens new ones
+tracks:
+  python-django:
+    direction: >-
+      Make the database hang (or imagine it) and follow one request: where does its thread wait, and what
+      would ever make it stop waiting? Check every timeout between your view and the database socket, and
+      notice which one libpq does not have.
+    approach: >-
+      There are several different waits: for a pooled connection (the psycopg pool's timeout, set through
+      Django's OPTIONS["pool"]), for opening a connection (connect_timeout), and for a reply on an open
+      connection. libpq has no setting for the last one, and server-side timeouts cannot help when the
+      server never sees the query, so give each round trip a deadline yourself: for example a watchdog
+      thread that shuts down the socket of a query that has not returned (Django's execute_wrapper reaches
+      every query). A pooled connection can be dead by the time it is borrowed, so test idle ones (with a
+      deadline too). Then add the timeouts up: a failed write inside transaction.atomic makes Django
+      reconnect, so one request can wait the round-trip deadline plus the pool timeout: give each request
+      one deadline and cap every wait by what is left of it. Map OperationalError (PoolTimeout is one)
+      to 503.
+    pseudocode: |-
+      pool: OPTIONS["pool"] with a size that covers your threads per process, timeout ~2.5 s
+      connect: OPTIONS connect_timeout = 2 (psycopg's minimum; unset, it is 130 s)
+      every round trip: arm a deadline (~2 s); if it passes, shut down the connection's socket
+        -> the blocked call raises OperationalError at once; the pool discards the connection
+      borrowing: a connection idle for a while gets one empty query (under a short deadline) before use
+      per request: one budget (~2.5 s, middleware); every deadline and pool wait = min(own timeout, time left)
+      error handling: django.db.OperationalError / InterfaceError -> 503
+      recovery: nothing special; broken connections are replaced, without a restart

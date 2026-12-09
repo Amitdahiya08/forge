@@ -1,0 +1,33 @@
+direction: >-
+  Find the gap between reading how many seats are taken and inserting the booking. Two requests that
+  both pass the read are the oversell. What could make the second request see the first one's booking
+  before it decides?
+approach: >-
+  Make the decision and the write conflict in the database. Options: lock the slot row before counting
+  (SELECT ... FOR UPDATE), so requests for the same slot take turns; make the write itself conditional
+  so it only succeeds while seats remain; or run the transaction at SERIALIZABLE and retry when
+  Postgres aborts it. Whichever you choose, a request that loses a race must not answer 409 while
+  seats remain, so it either waits or retries.
+pseudocode: |-
+  POST /slots/{id}/bookings (one possible design):
+    begin transaction
+      lock the slot's row so other bookings for it wait  (404 if absent)
+      count taken seats
+      if taken >= capacity: rollback, respond 409
+      insert the booking
+    commit  (the lock is released here)
+    respond 201
+  check the transaction really is one: a proxy-based @Transactional only applies when called through the bean, not from the same class
+
+tracks:
+  python-django:
+    pseudocode: |-
+      POST /slots/{id}/bookings (one possible design):
+        begin transaction
+          lock the slot's row so other bookings for it wait  (404 if absent)
+          count taken seats
+          if taken >= capacity: rollback, respond 409
+          insert the booking
+        commit  (the lock is released here)
+        respond 201
+      check the transaction really spans all of it: the lock lasts only until the outermost atomic block exits, and code after that block runs in autocommit

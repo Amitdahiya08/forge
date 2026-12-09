@@ -1,0 +1,35 @@
+## Why this chapter
+
+When a database stops answering without closing its connections, nothing reports an error. Every request waits, then the next ones wait behind them, and the whole service hangs until someone restarts it. This chapter makes your service say "unavailable" quickly instead, and recover by itself.
+
+## What you will build
+
+When Postgres hangs, the main write endpoints answer `503` within 3 seconds. When Postgres is merely slow, 30 slot creations at once still succeed. When Postgres comes back, writes work again within 5 seconds, with no restart. Forge causes both conditions with Toxiproxy, a proxy between your service and Postgres.
+
+## Steps
+
+1. Read the lesson's "The idea" section and the timeout table for your language. Note each timeout's default value.
+2. Run the tests. With default settings, the hung-database check will probably fail because your service takes far longer than 3 seconds to answer.
+3. Follow one request while the database hangs: where does it wait, and what would ever make it stop?
+4. Check the defaults of every timeout between your handler and the database, and which ones still fire when the database never receives the query.
+
+<Java>
+
+These are set in `application.properties` and in the JDBC URL.
+
+</Java>
+
+<Python>
+
+These are set in `DATABASES` in `slot/settings.py`. Read the Python parts of the lesson closely: one of the waits has no setting.
+
+</Python>
+
+5. Turn the resulting errors into `503`, not `500`.
+6. Run the tests and check the slow-database case still passes. Timeouts that are too short break it.
+
+## Words you will meet
+
+**connection pool**: a few open database connections that requests borrow and give back.
+**timeout**: the longest your code will wait for something before giving up.
+**503 Service Unavailable**: the HTTP status for "I cannot handle this right now, try later".

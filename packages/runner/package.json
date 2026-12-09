@@ -1,0 +1,16 @@
+{
+  "name": "@forge/runner",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": { ".": "./src/index.ts" },
+  "dependencies": {
+    "@forge/shared": "*",
+    "@forge/testkit": "*",
+    "ioredis": "^5.11.1",
+    "postgres": "^3.4.9",
+    "tsx": "^4.23.15",
+    "yaml": "^2.9.1",
+    "zod": "^4.6.7"
+  }
+}

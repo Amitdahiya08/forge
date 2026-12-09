@@ -1,0 +1,77 @@
+cards:
+  - slug: pay-timeout-is-unknown
+    type: what_breaks
+    front: >-
+      The charge call to the provider times out after 10 seconds. The code marks the payment FAILED,
+      and the customer retries, which sends a new charge with a freshly generated idempotency key.
+      What can happen?
+    back: >-
+      The first charge may have succeeded with its response lost, so the customer is charged twice.
+      Record UNKNOWN, keep the original key, and resolve it by querying or retrying with that key.
+
+      Why: a timeout says nothing about whether money moved, and only the same key protects a retry.
+  - slug: pay-key-in-memory
+    track: java-spring
+    type: spot_bug
+    front: |-
+      ```java
+      public void charge(Payment p) {
+          payments.markPending(p.id());
+          String key = UUID.randomUUID().toString();
+          provider.charge(p.amount(), key);
+      }
+      ```
+      The process crashes after the provider charged but before it replied. What goes wrong when a
+      reconciler retries this payment?
+    back: >-
+      The key existed only in memory, so the retry cannot send it. A new key makes the provider treat
+      the retry as a new charge: the customer pays twice.
+
+      Why: the provider idempotency key must be stored on the payment row before the first call.
+  - slug: pay-key-in-memory-django
+    track: python-django
+    type: spot_bug
+    front: |-
+      ```python
+      def charge(payment):
+          Payment.objects.filter(pk=payment.pk).update(status="PENDING")
+          key = str(uuid.uuid4())
+          provider.charge(payment.amount, idempotency_key=key)
+      ```
+      The process crashes after the provider charged but before it replied. What goes wrong when a
+      reconciler retries this payment?
+    back: >-
+      The key existed only in memory, so the retry cannot send it. A new key makes the provider treat
+      the retry as a new charge: the customer pays twice.
+
+      Why: the provider idempotency key must be stored on the payment row before the first call.
+  - slug: pay-conditional-update
+    type: read_output
+    front: >-
+      The webhook handler has just committed SUCCEEDED. The timeout handler, which was waiting on the
+      row, runs `update payments set status = 'UNKNOWN' where id = 1 and status = 'PENDING'` and gets
+      `UPDATE 0`. What should it do, and what would `where id = 1` alone have done?
+    back: >-
+      Treat it as "already decided" and stop. Without the status condition it would have updated the
+      row to UNKNOWN, moving a captured payment backwards.
+
+      Why: a waiting update re-checks its WHERE clause against the committed row under Read Committed.
+  - slug: pay-webhook-first
+    type: short
+    front: >-
+      The provider's charge.succeeded webhook arrives and is processed before the HTTP response to
+      the charge call. When the response does arrive, what should its handler do?
+    back: >-
+      Run the same conditional transition (`where status in ('PENDING','UNKNOWN')`), get a row count
+      of 0, and treat the payment as already succeeded. No error, no second charge.
+
+      Why: with conditional transitions every path can arrive in any order and the result is the same.
+  - slug: pay-dedupe-not-enough
+    type: short
+    front: >-
+      You dedupe webhooks by event id. Why do you still need `where status = ...` on the status update?
+    back: >-
+      Event ids only stop the same event being applied twice. Other writers (the HTTP response, the
+      timeout handler, the reconciler, a different event) still race on the same payment row.
+
+      Why: dedupe makes one event idempotent; conditional transitions make all writers safe together.

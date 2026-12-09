@@ -1,0 +1,367 @@
+# All projects in the Forge year, shown on the home page and on each project's
+# overview page, including projects whose content is not built yet.
+# Source: docs/02-curriculum.md (topics, stages, gauntlets, checklist items) and
+# docs/04-implementation-spec.md section 16 (milestones). Where the curriculum
+# does not name a tool, the entry says so rather than guessing.
+# `course` links a project to content/courses/<slug> once it exists.
+projects:
+  - slug: booking-core
+    order: 1
+    course: slot-booking-core
+    name: Booking core under contention
+    tagline: Build a booking API that never oversells, never double-charges, and stays up under a spike.
+    weeks: 8
+    language: Java with Spring Boot, or Python with Django
+    tracks: ["Java + Spring Boot", "Python + Django"]
+    requires: []
+    available_in: M1
+    unlocks: Available now, with all 10 stages and two gauntlets (flash sale, payment chaos).
+    summary: >-
+      You build the core of Slot, a booking platform for time-slotted experiences such as tours
+      and attractions: limited seats per slot, holds while a customer pays, payments and
+      confirmation. You start with a naive version, watch it oversell under concurrent load, and
+      fix it the way production systems do. Then you add idempotency, a payment state machine
+      against a flaky provider, caching, rate limiting and connection pooling, and finish by
+      surviving a flash sale with injected failures.
+    outcomes:
+      - Design a schema whose constraints make bad data impossible, and read EXPLAIN plans to index it
+      - Explain what transactions and isolation levels guarantee, and which anomalies they still allow
+      - Prevent overselling with row locks, conditional writes or optimistic concurrency, and defend the choice
+      - Hold inventory with expiring reservations without blocking seats or racing at expiry
+      - Make writes safe to retry with idempotency keys
+      - Model payments as a state machine that survives a provider that fails, times out or calls back twice
+      - Cache availability in Redis without stampedes, and rate-limit abusive clients
+      - Size connection pools and timeouts, and log in a structured way you can debug from
+    tech:
+      - { name: "Java 25 + Spring Boot 4.2", use: "One language track: web framework, transactions, JDBC" }
+      - { name: "Python 3.13 + Django", use: "The other language track: ORM, transaction.atomic, select_for_update" }
+      - { name: "PostgreSQL 18", use: "The system of record; locking and isolation" }
+      - { name: "Redis 8", use: "Availability cache and rate limiting (later stages)" }
+      - { name: "Maven or uv", use: "Build, through the wrapper (Java) or uv (Python) in your repo" }
+      - { name: "Docker", use: "Runs Postgres, Redis and Toxiproxy for you" }
+      - { name: "Toxiproxy", use: "Injects latency and dropped connections (gauntlet)" }
+      - { name: "k6", use: "Load generation for the gauntlet" }
+    skills:
+      - Schema design
+      - Indexes and EXPLAIN
+      - Transactions and isolation levels
+      - Row locks vs optimistic concurrency
+      - Reservation holds with expiry
+      - Idempotency keys
+      - Payment state machine
+      - Redis caching and stampede protection
+      - Rate limiting
+      - Connection pooling
+      - API design (pagination, errors, versioning)
+      - Structured logging
+    prerequisites:
+      - Comfortable writing Java (a basic Spring Boot REST controller) or Python (a basic Django view)
+      - Basic SQL (SELECT, INSERT, UPDATE, JOIN)
+      - Docker Desktop, plus JDK 25 (Java track) or uv (Python track); no infrastructure knowledge needed, Forge starts it
+    stages:
+      - Data model and CRUD
+      - Naive booking (and watch it oversell)
+      - Fix with locking
+      - Holds with expiry
+      - Idempotent booking
+      - Payment state machine with a flaky mock provider
+      - Caching availability
+      - Rate limiter
+      - Pooling and timeouts
+      - Reconciliation job
+    gauntlet:
+      - 10,000 users for 100 seats with zero oversell
+      - Process killed mid-payment with no lost or duplicate charge
+      - Client retry storm
+      - Database restart
+      - A p99 latency target
+    deliverables: [Design doc, Runbook, Postmortem of one drill, Mock system design interview]
+    interview_problems: [Ticket booking, Flash sale, Rate limiter, Payment system]
+    checklist_items: [2, 3, 8, 9, 13, 14, 26, 30, 33]
+
+  - slug: event-driven
+    order: 2
+    name: Event-driven pipeline
+    tagline: Move confirmations, notifications and expiry off the request path without losing or duplicating anything.
+    weeks: 7
+    language: Java with Spring Boot or Python with Django, the same track as project 1 (Go optional for one service)
+    tracks: ["Java + Spring Boot", "Python + Django"]
+    requires: [1]
+    available_in: M6
+    unlocks: Locked. Unlocks after project 1's gauntlet; content arrives with milestone M6.
+    summary: >-
+      Slot's request path does too much. You move confirmations, notifications and hold expiry into
+      events, publish them reliably from the database, consume them exactly once in effect, and split
+      notifications into a second deployable service. You coordinate booking, payment and
+      confirmation as a saga, and you change an event's schema without downtime.
+    outcomes:
+      - Choose Kafka partition keys and consumer groups for ordering and scale
+      - Publish events reliably with the transactional outbox pattern
+      - Build idempotent consumers for at-least-once delivery
+      - Handle failures with retries and dead-letter queues
+      - Coordinate a multi-step business process as a saga with compensation
+      - Detect and respond to consumer lag and backpressure
+      - Evolve event schemas without breaking consumers
+      - Split out and run a second service
+    tech:
+      - { name: "Java + Spring Boot, or Python + Django", use: "Slot and the new notification service, in your project 1 track" }
+      - { name: "Apache Kafka (KRaft, single broker)", use: "The event log" }
+      - { name: "PostgreSQL", use: "Outbox table and service data" }
+      - { name: "Docker", use: "Runs Kafka and the rest of the environment" }
+      - { name: "Go (optional)", use: "Stretch goal for the notification service" }
+    skills:
+      - Kafka partitions, keys and consumer groups
+      - Transactional outbox
+      - At-least-once delivery with idempotent consumers
+      - Ordering
+      - Retries and dead-letter queues
+      - Sagas and compensation
+      - Backpressure and lag
+      - Schema evolution
+      - Scheduled jobs
+      - Splitting out a second service
+    prerequisites: [Project 1 complete, including its gauntlet]
+    stages:
+      - Outbox table and relay
+      - First consumer
+      - Idempotent consumer
+      - Retry and dead-letter
+      - Notification service as a separate deployable
+      - Saga for booking, payment and confirm
+      - Delayed jobs for hold expiry
+      - Schema change without downtime
+    gauntlet:
+      - Consumer killed mid-batch with no loss and no duplicate effect
+      - Poison message
+      - Broker restart
+      - Lag alert fires
+      - Replay from an old offset is harmless
+    deliverables: [Design doc, Runbook, Postmortem of one drill, Mock system design interview]
+    interview_problems: [Notification system, Job scheduler, Message queue internals]
+    checklist_items: [3, 6, 30, 34]
+
+  - slug: ship-it
+    order: 3
+    name: "Ship it: containers, Kubernetes, CI/CD, observability"
+    tagline: Deploy projects 1 and 2 to a local Kubernetes cluster and operate them like production.
+    weeks: 8
+    language: Your Java services, plus YAML, Helm and pipeline config
+    tracks: ["Any language from projects 1 and 2"]
+    requires: [1, 2]
+    available_in: M7
+    unlocks: Locked. Unlocks after project 2's gauntlet; content arrives with milestone M7 (Docker needs about 12 GB).
+    summary: >-
+      You package Slot and the notification service as lean images, deploy them to a local
+      Kubernetes cluster, and make them observable with metrics, traces and SLO alerts. You build a
+      CI pipeline with canary releases and automatic rollback, add autoscaling, and run a migration
+      during a deploy. The gauntlet ends with a game day where you diagnose an unknown fault from
+      telemetry alone.
+    outcomes:
+      - Write lean, layered Docker images
+      - Deploy with Kubernetes deployments, services, config and secrets
+      - Configure probes, resource requests and limits, autoscaling and graceful shutdown
+      - Package releases with Helm and ship them through a GitHub Actions pipeline
+      - Roll out with canaries and roll back automatically
+      - Run backward-compatible database migrations during a deploy
+      - Trace requests across HTTP and Kafka with OpenTelemetry
+      - Build Prometheus metrics, Grafana dashboards, SLOs and burn-rate alerts
+    tech:
+      - { name: "Docker", use: "Images" }
+      - { name: "Kubernetes (k3d, local)", use: "The cluster" }
+      - { name: "Helm", use: "Packaging releases" }
+      - { name: "GitHub Actions", use: "CI/CD pipeline" }
+      - { name: "OpenTelemetry", use: "Distributed tracing" }
+      - { name: "Prometheus", use: "Metrics and alerting" }
+      - { name: "Grafana", use: "Dashboards" }
+      - { name: "Chaos Mesh", use: "Fault injection in the cluster" }
+    skills:
+      - Dockerfiles and image layers
+      - Kubernetes deployments, services, config and secrets
+      - Probes
+      - Requests, limits and autoscaling
+      - Helm
+      - GitHub Actions pipeline
+      - Rolling and canary deploys with rollback
+      - Backward-compatible migrations
+      - OpenTelemetry tracing
+      - Prometheus metrics and Grafana dashboards
+      - SLOs and burn-rate alerts
+      - Graceful shutdown
+    prerequisites: [Projects 1 and 2 complete, Docker Desktop memory raised to about 12 GB]
+    stages:
+      - Lean images
+      - Cluster up, services deployed
+      - Probes and graceful shutdown
+      - Metrics and dashboard
+      - Tracing across HTTP and Kafka
+      - SLO and alerts
+      - CI pipeline
+      - Canary and automatic rollback
+      - Autoscaling
+      - Migration during deploy
+    gauntlet:
+      - Pods killed under load with the SLO held
+      - Injected network latency
+      - A bad release rolled back automatically
+      - Game day with an unknown fault, diagnosed from telemetry alone
+      - Postmortem
+    deliverables: [Design doc, Runbook, Postmortem of the game day, Mock system design interview]
+    interview_problems: ['"How would you deploy and monitor this?" follow-ups']
+    checklist_items: [1, 4, 5, 7, 10, 11, 15, 16, 17, 18, 19, 20, 21, 22, 23, 25, 34, 35]
+
+  - slug: ai-ops-agent
+    order: 4
+    name: AI operations agent
+    tagline: Build a support and on-call agent for Slot that takes real actions, measured by evals.
+    weeks: 8
+    language: TypeScript or Python
+    tracks: ["TypeScript", "Python"]
+    requires: [1]
+    available_in: M8
+    unlocks: Locked; content arrives with milestone M8. Needs only project 1 (projects 2 and 3 can be skipped).
+    summary: >-
+      You build an agent that answers customer questions, takes actions through tools (look up,
+      rebook, refund within policy), and helps on-call by searching the runbooks and postmortems you
+      wrote in earlier projects. You write the agent loop by hand, trace every call, build an eval
+      set from real failures, and defend it against prompt injection. Every stage ends with a tutor
+      review of your code for idiom, in TypeScript or Python. It needs only project 1: the agent acts
+      through Slot's API and searches the runbooks and postmortems you wrote there (and in project 2, if
+      you did it). Project 3 is not needed.
+    outcomes:
+      - Call a model API with streaming and tools, and write the agent loop yourself
+      - Decide between a fixed workflow and an agent for a given task
+      - Design tools with permissions over a real API
+      - Build retrieval with chunking, hybrid search and reranking
+      - Build evals from error analysis, and validate LLM judges against your own labels
+      - Control cost and latency with prompt caching and budgets
+      - Trace model and tool calls
+      - Defend against prompt injection and require human approval for risky actions
+    tech:
+      - { name: "TypeScript (Node.js) or Python", use: "The agent, in the language you choose" }
+      - { name: "Claude API", use: "The model, with your own API key and budget" }
+      - { name: "Slot API", use: "The tools the agent acts through" }
+      - { name: "Your runbooks and postmortems", use: "The retrieval corpus (from project 1, plus project 2 if done)" }
+      - { name: "Search, eval and tracing tools", use: "Chosen when this project is specified" }
+    skills:
+      - Model API and streaming
+      - Tool design
+      - The agent loop built by hand
+      - Workflows vs agents
+      - Context engineering
+      - Retrieval (chunking, hybrid search, reranking)
+      - Evals from error analysis
+      - LLM judges validated against own labels
+      - Prompt caching and cost budgets
+      - Tracing for model calls
+      - Guardrails and prompt injection
+    prerequisites: [Project 1 complete (projects 2 and 3 are optional), An Anthropic API key with a budget you set]
+    stages:
+      - Single call with tools
+      - Agent loop
+      - Tools over the Slot API with permissions
+      - Retrieval over runbooks
+      - Trace everything
+      - Build an eval set from real failures
+      - Judge and CI eval gate
+      - Cost and latency budget
+      - Injection defences
+      - Human approval for risky actions
+    gauntlet:
+      - Eval suite passes at a stated rate
+      - Adversarial prompt set
+      - Model provider outage and rate-limit drill
+      - Cost per resolved task under budget
+    deliverables: [Design doc, Runbook, Postmortem of one drill, Mock system design interview]
+    interview_problems: [AI engineer and forward-deployed engineer system design]
+    checklist_items: []
+
+  - slug: aws-iac
+    order: 5
+    name: AWS with infrastructure as code
+    tagline: Put Slot on real cloud infrastructure from code, and tear it down again.
+    weeks: 5
+    language: Terraform (HCL)
+    tracks: ["Terraform (HCL)"]
+    requires: [1]
+    available_in: M9
+    unlocks: Locked. Unlocks after project 4's gauntlet; content arrives with milestone M9. Uses real money (estimated tens of dollars).
+    summary: >-
+      You define Slot's cloud infrastructure in Terraform: network, permissions, managed Postgres
+      with backups, container hosting, a load balancer with TLS, and secrets. You set a budget alarm
+      first, then prove you can destroy and recreate everything, restore the database to a point in
+      time, and survive losing an availability zone.
+    outcomes:
+      - Design a VPC with subnets and security groups
+      - Write least-privilege IAM policies
+      - Run managed Postgres with backups and point-in-time recovery
+      - Host containers behind a load balancer with TLS
+      - Manage secrets without putting them in code
+      - Structure Terraform state and modules
+      - Control cost with budgets and verify teardown
+      - Plan and rehearse disaster recovery
+    tech:
+      - { name: "AWS", use: "VPC, IAM, managed Postgres, container hosting, load balancer, Secrets Manager, budgets" }
+      - { name: "Terraform", use: "Infrastructure as code" }
+      - { name: "AWS CLI", use: "Checks and teardown verification (named profile)" }
+    skills:
+      - VPC, subnets and security groups
+      - IAM least privilege
+      - Managed Postgres with backups and point-in-time recovery
+      - Container hosting
+      - Load balancer and TLS
+      - Secrets manager
+      - Terraform state and modules
+      - Cost budgets
+      - Disaster recovery
+    prerequisites: [Projects 1–4 complete, An AWS account with a budget alarm (set up in the first stage)]
+    stages: [Stage list is written when this project is specified]
+    gauntlet:
+      - Destroy and recreate everything from code
+      - Restore the database to a point in time
+      - Simulate an availability-zone loss
+      - Produce a cost report
+    deliverables: [Design doc, Runbook, Postmortem of one drill, Mock system design interview]
+    interview_problems: []
+    checklist_items: [7, 24, 25, 28, 29, 31, 32]
+
+  - slug: data-pipeline
+    order: 6
+    name: Data pipeline
+    tagline: Stream booking changes to an analytics store, idempotently and on time.
+    weeks: 5
+    optional: true
+    language: Chosen when this project is specified
+    tracks: ["Chosen when this project is specified"]
+    requires: [1]
+    available_in: later
+    unlocks: Optional and locked. Specified after project 5, if you choose to do it.
+    summary: >-
+      You capture every change to bookings and stream it into an analytics store, handle late data
+      and backfills without duplicates, check data quality, and survive an upstream schema change
+      while meeting a freshness target. Optional, because you already work with a warehouse daily.
+    outcomes:
+      - Capture database changes as a stream (change data capture)
+      - Choose between stream and batch processing
+      - Handle late-arriving data
+      - Load idempotently and backfill without duplicates
+      - Check data quality automatically
+      - Orchestrate pipeline jobs
+    tech:
+      - { name: "Tools to be chosen", use: "Picked when this project is specified (the curriculum names the skills, not the tools)" }
+    skills:
+      - Change data capture
+      - Stream vs batch
+      - Late data
+      - Idempotent loads
+      - Backfills
+      - Data quality checks
+      - Orchestration
+    prerequisites: [Projects 1–5 complete]
+    stages: [Stage list is written when this project is specified]
+    gauntlet:
+      - Backfill a day without duplicates
+      - Survive an upstream schema change
+      - Meet a freshness target
+    deliverables: [Design doc, Runbook, Postmortem of one drill]
+    interview_problems: []
+    checklist_items: []

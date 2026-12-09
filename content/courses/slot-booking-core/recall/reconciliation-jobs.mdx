@@ -1,0 +1,29 @@
+---
+gist: No transaction spans your database and the provider, so a scheduled job lists both sides, matches them by a shared reference, classifies each item, and repairs it with conditional, repeatable writes.
+---
+
+## Remember
+
+- After a crash, each operation is matched, unfinished (they did it, you say `pending`), missing there, missing here, or mismatched.
+- For money that has moved, the provider's or bank's list is the system of record; your table is a claim about it.
+- Match by a reference you generated and sent, such as your payment id. Without one, matching on amount and time is guesswork.
+- Repairs: unfinished, mark it done. Missing there, act only after a grace window, since their list may be late. Missing here, usually refund. Mismatched, send to a person.
+- A `FULL JOIN` classifies both sides. Find orphans with `NOT EXISTS` or `LEFT JOIN ... where p.id is null`.
+- Every repair restates its condition (`... and status = 'pending'`), so repeated or overlapping runs change nothing.
+- Run on a schedule and on demand. Log and count every repair.
+
+## Interview focus
+
+<Interview>
+- Retries and idempotency keys cannot fix a crash between the external call and the local update. The process that would retry is gone.
+- Reconciler versus a slow live request: the reconciler's conditional update waits on the row lock, re-checks `status = 'pending'` after commit, and gets `UPDATE 0`. Exactly one acts.
+- Grace window: longer than the other side's posting delay. Better, ask about one reference rather than inferring from absence in a list.
+- Reading the log: steady `marked_sent` means requests die between two steps, so fix the source. Any `missing_here` or `mismatched` means money moved without your decision and needs a person.
+</Interview>
+
+## Traps
+
+- `id not in (select reference ...)` returns nothing once any reference is null, so the job reports zero problems for weeks.
+- A grace window shorter than the bank's delay: accepted payouts are marked failed, re-sent, and paid twice.
+- Read the status, decide in code, then `update ... where id = ?`: overwrites a live request's `sent`.
+- Refunds or recalls without an idempotency key derived from the reference: overlapping runs send two.

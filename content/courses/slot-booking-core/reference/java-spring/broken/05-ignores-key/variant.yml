@@ -1,0 +1,4 @@
+description: The Idempotency-Key header is read but never used, so a retried request books a second seat.
+stage: idempotent-booking
+expect: fail
+message_includes: "Expected the second POST with the same Idempotency-Key to return the original booking (id"

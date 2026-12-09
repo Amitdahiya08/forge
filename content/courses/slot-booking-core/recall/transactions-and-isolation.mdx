@@ -1,0 +1,40 @@
+---
+gist: A transaction makes writes all-or-nothing and controls what you see of others, but it does not make "read, decide, write" safe under concurrency.
+---
+
+## Remember
+
+- A transaction gives atomicity, durability, and the isolation level you choose. It is not a lock.
+- Read Committed (Postgres default): each statement sees data committed before that statement began, never uncommitted data.
+- Repeatable Read: the whole transaction sees the snapshot from its first statement. Updating a row changed since then fails with `could not serialize access due to concurrent update`.
+- Serializable also fails transactions whose combined effect no serial order could produce.
+- The dangerous pattern: read a value, decide in application code, write the result. One write silently overwriting another is a lost update.
+- Under Read Committed, an `UPDATE` on a row another transaction changed waits, then re-reads the new version. `balance = balance - 80` is safe; `balance = 20` computed from an old read is not.
+- `remaining = capacity - count(bookings)` cannot drift; an index on `bookings.slot_id` keeps the count cheap.
+
+<Java>
+
+- `@Transactional` uses the database default unless you set `isolation`: Read Committed on Postgres.
+
+</Java>
+
+<Python>
+
+- `transaction.atomic()` also runs at the database default: Read Committed on Postgres.
+
+</Python>
+
+## Interview focus
+
+<Interview>
+- The isolation level decides who finds out about a conflict, not whether the application must handle it. Higher levels turn a silent lost update into an error.
+- On SQLSTATE `40001`, abort and retry the whole transaction, which re-reads and decides again. The whole transaction must be safe to run twice.
+- Races pass tests because tests send one request at a time. At 200 requests a second on one row, a millisecond window is hit many times an hour.
+</Interview>
+
+## Traps
+
+- "We added a transaction and it still happens": the window shrinks, the bug stays. Follow every value read into code and written back.
+- Raising isolation without a retry: correct data, but `could not serialize access` becomes 500s on the busiest page.
+- Lost updates show up as drifting counters and balances, never as an exception.
+- Two requests both `count(*)` 4 on a 5-seat slot and both insert: six bookings on five seats.

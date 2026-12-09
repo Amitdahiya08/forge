@@ -1,0 +1,36 @@
+## Why this chapter
+
+If a tour can be saved with zero seats, or with a start time nobody can read, every later step has to cope with it, and customers see the mistake. This chapter is about refusing bad data before it is stored.
+
+## What you will build
+
+Your service creates slots (an experience, a start time and a number of seats), returns one by its id, and lists all slots for one experience. It answers `400` for nonsense such as a capacity of `0` or a start time of "next tuesday". The brief's "Contract" section lists every field and status code.
+
+## Steps
+
+1. Read the lesson's "The idea" section: check constraints, the two timestamp types, and which layer says no.
+2. Press **Run tests** before writing anything. The first failure will be a `404` from `POST /slots`, because the endpoint does not exist yet.
+3. Create the slots table so your service builds it when it starts. Every run begins with an empty database.
+
+<Java>
+
+Add a controller next to `HealthController.java` in `src/main/java/dev/slot/`. The starter already has Spring JDBC and the Postgres driver.
+
+</Java>
+
+<Python>
+
+Add a model in `slot/models.py` and run `uv run python manage.py makemigrations`. Views go in `slot/views.py`, paths in `slot/urls.py`.
+
+</Python>
+
+4. Write `POST /slots` for a valid request, then `GET /slots/{id}`. Run the tests after each.
+5. Take the invalid requests in "Done when" one by one. For each, ask where your code notices the problem, and what status the client sees.
+6. Write the list endpoint last, and check its order.
+
+## Words you will meet
+
+**schema**: the definition of your tables, their columns and the rules on them.
+**constraint**: a rule the database enforces on every row, such as "capacity must be above 0".
+**ISO-8601**: the standard text format for dates and times, like `2031-01-11T09:00:00Z`.
+**offset**: the part of a time that says how far it is from UTC, such as `Z` or `+05:30`.

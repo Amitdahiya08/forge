@@ -1,0 +1,10 @@
+# Gauntlet release gate (spec 16, M4): the reference passes each scenario N
+# times running, and each listed broken variant fails the named invariant.
+reference_runs: 5
+variants:
+  - variant: 03-read-then-write
+    scenario: flash-sale
+    fails: no-oversell
+  - variant: 06-no-provider-idempotency
+    scenario: payment-chaos
+    fails: charged-at-most-once

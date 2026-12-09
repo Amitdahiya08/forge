@@ -1,0 +1,5 @@
+description: Looks the key up first and only records it after booking, so simultaneous duplicates all see "not seen yet" and each books a seat.
+stage: idempotent-booking
+expect: fail
+runs: 3
+message_includes: "The 201 responses carried"

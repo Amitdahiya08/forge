@@ -1,0 +1,71 @@
+cards:
+  - slug: for-update-holds-until-commit
+    type: short
+    front: >-
+      Transaction A runs `select capacity from slots where id = 7 for update`. Transaction B runs the
+      same statement a moment later. What happens to B, and until when?
+    back: >-
+      B blocks. It waits until A commits or rolls back, then reads the row (seeing A's changes in
+      READ COMMITTED) and takes the lock itself.
+
+      Why: row locks are held to the end of the transaction, not the statement.
+  - slug: self-invocation
+    track: java-spring
+    type: spot_bug
+    front: |-
+      ```java
+      public BookingView book(long slotId, String userId) {
+          return insertBooking(slotId, userId);
+      }
+      @Transactional
+      public BookingView insertBooking(long slotId, String userId) {
+          lockSlot(slotId);   // select ... for update
+          ...
+      }
+      ```
+      Under load this still oversells. Why?
+    back: >-
+      `book` calls `insertBooking` on `this`, not through Spring's proxy, so no transaction starts.
+      Each statement auto-commits and the FOR UPDATE lock is released immediately.
+
+      Why: proxy-based @Transactional only intercepts calls that come in through the bean.
+  - slug: atomic-block-ends-early
+    track: python-django
+    type: spot_bug
+    front: |-
+      ```python
+      def book(slot_id, user_id):
+          with transaction.atomic():
+              slot = Slot.objects.select_for_update().get(pk=slot_id)
+          taken = Booking.objects.filter(slot_id=slot_id).count()
+          if taken >= slot.capacity:
+              raise SlotFull()
+          return Booking.objects.create(slot_id=slot_id, user_id=user_id)
+      ```
+      Under load this still oversells. Why?
+    back: >-
+      The lock is released when the `with` block exits and commits, before the count. The count and the
+      insert then run in autocommit, so two requests can both see a free seat and both insert.
+
+      Why: a row lock lasts until the transaction ends, and the outermost `atomic` block ends it.
+  - slug: serializable-needs-retry
+    type: what_breaks
+    front: >-
+      You switch the booking transaction to SERIALIZABLE and remove the lock. 50 customers book a
+      5-seat slot. No oversell, but some customers see an error. What error, and what is missing?
+    back: >-
+      Postgres aborts conflicting transactions with SQLSTATE 40001 (serialization failure), which
+      surfaces as a 500. The application must retry the whole transaction.
+
+      Why: SERIALIZABLE prevents anomalies by failing transactions, not by making them wait.
+  - slug: lock-cost
+    type: short
+    front: >-
+      With a per-slot row lock, 1,000 requests arrive for one slot. Each booking transaction holds the
+      lock for 4 ms. Roughly how long does the last request wait, and what other resource runs out?
+    back: >-
+      About 4 seconds (1,000 × 4 ms, serialised). Meanwhile each waiting request holds a database
+      connection and a worker (thread or process), so the service runs out of them and unrelated
+      requests queue too.
+
+      Why: a lock serialises work on the hot row; waiters still occupy connections and workers.

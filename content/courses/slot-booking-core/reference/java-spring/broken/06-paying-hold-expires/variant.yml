@@ -1,0 +1,4 @@
+description: A hold being paid for still expires at its expiresAt, so a slow payment succeeds for a seat the hold no longer keeps.
+stage: payment-state-machine
+expect: fail
+message_includes: "The payment is FAILED, but the provider charged the customer"

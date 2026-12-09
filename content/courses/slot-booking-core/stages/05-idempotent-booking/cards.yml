@@ -1,0 +1,85 @@
+cards:
+  - slug: idem-check-then-insert
+    track: java-spring
+    type: spot_bug
+    front: |-
+      ```java
+      @Transactional
+      public Response create(String key, Request req) {
+          var existing = keys.findById(key);
+          if (existing.isPresent()) return existing.get().response();
+          var result = doWork(req);
+          keys.save(new KeyRecord(key, hash(req), result));
+          return result;
+      }
+      ```
+      Two retries with the same key arrive 5 ms apart. What can happen?
+    back: >-
+      Both `findById` calls can return empty, so both run `doWork`. With no unique constraint, the work
+      commits twice. With one, the second `save` fails and the client gets a 500 instead of the
+      replay, and any side effect outside the database (an email, a provider call) already ran twice.
+
+      Why: a read followed by an insert is check-then-write; the insert itself must be the check.
+  - slug: idem-check-then-insert-django
+    track: python-django
+    type: spot_bug
+    front: |-
+      ```python
+      @transaction.atomic
+      def create(key, req):
+          existing = IdempotencyKey.objects.filter(key=key).first()
+          if existing:
+              return existing.response
+          result = do_work(req)
+          IdempotencyKey.objects.create(key=key, request_hash=fingerprint(req), response=result)
+          return result
+      ```
+      Two retries with the same key arrive 5 ms apart. What can happen?
+    back: >-
+      Both `.first()` calls can return None, so both run `do_work`. With no unique constraint, the work
+      commits twice. With one, the second `create` raises `IntegrityError` and the client gets a 500
+      instead of the replay, and any side effect outside the database (an email, a provider call)
+      already ran twice.
+
+      Why: a read followed by an insert is check-then-write; the insert itself must be the check.
+  - slug: idem-insert-waits
+    type: read_output
+    front: >-
+      Session A ran `insert into idempotency_keys ... on conflict (key) do nothing returning key` and
+      has not committed. Session B runs the same statement and prints `INSERT 0 0` after
+      `Time: 693.107 ms`. What happened to B, and what should its code do next?
+    back: >-
+      B waited for A's transaction to finish. A committed, so B's insert did nothing. B should read the
+      key record, compare fingerprints, and replay the stored response.
+
+      Why: an insert that conflicts with an uncommitted row waits to see whether that row commits.
+  - slug: idem-fingerprint-mismatch
+    type: short
+    front: >-
+      A key arrives that already has a stored 201 response, but this request's body asks for a
+      different amount. Why not just replay the stored 201, and what should you return?
+    back: >-
+      Replaying would tell the client its new request succeeded when it never ran. Reject it, with
+      422 as the IETF draft recommends, so the client's key-reuse bug surfaces.
+
+      Why: a key names one request, and the fingerprint is how the server checks that.
+  - slug: idem-split-tx-crash
+    type: what_breaks
+    front: >-
+      The key is claimed in its own committed transaction, then the work runs in a second one. The
+      process is killed between the two. What does every later retry with that key see?
+    back: >-
+      A key record with no response, so it gets "still in progress" (409) on every retry, forever,
+      unless something lets a retry take over a key that has been in progress too long.
+
+      Why: splitting key and work means a crash can leave the key claimed with no outcome.
+  - slug: idem-5xx-storage
+    type: short
+    front: >-
+      The key insert and the business write share one transaction. The write throws an unexpected
+      exception and the client gets a 500. What does the client's retry with the same key do?
+    back: >-
+      It runs the operation again from scratch. The rollback removed the key record along with the
+      partial work, so no stored response exists to replay.
+
+      Why: in a shared transaction, a failure that rolls back leaves no trace of the key.

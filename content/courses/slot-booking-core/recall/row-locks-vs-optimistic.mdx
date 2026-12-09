@@ -1,0 +1,38 @@
+---
+gist: Make the database refuse or delay the second of two conflicting decisions, using a row lock, a conditional write, or an optimistic retry, and know who waits and who retries in each.
+---
+
+## Remember
+
+- Pessimistic: `SELECT ... FOR UPDATE` locks rows until `COMMIT` or `ROLLBACK`. Others wait, then read the committed value. It works only inside a real transaction, and every path that decides must take the same lock.
+- Conditional write: `update ... set balance = balance - 80 where id = 1 and balance >= 80`. The second updater waits, re-checks the `WHERE` on the committed row, and updates nothing. Row count 1 means success, 0 means refused.
+- Optimistic: `where version = :versionYouRead` (0 rows means you lost), or `SERIALIZABLE`, which aborts one of two conflicting transactions with `40001`. The loser retries the whole transaction.
+- One hot row: locks queue predictably; optimistic designs waste work on aborts. Low contention: conditional and optimistic writes are cheapest.
+- A loser waits or retries. It never answers `409` while seats remain.
+
+<Java>
+
+- `@Transactional` works through a proxy. Calling it from the same class (`this.method()`) starts no transaction, so statements auto-commit and the `FOR UPDATE` lock is released at once. Check with `logging.level.org.springframework.transaction=TRACE`.
+
+</Java>
+
+<Python>
+
+- `select_for_update()` must run inside `transaction.atomic()`. For a conditional write, use `filter(...).update(...)` with an `F()` expression and check the returned row count.
+
+</Python>
+
+## Interview focus
+
+<Interview>
+- Locks win on a hot row; optimistic wins when conflicts are rare. You chose wrong if `40001` errors climb faster than traffic, or lock waiters fill the pool.
+- Hot-row cost: 1,000 requests holding a lock for 4 ms each take about 4 seconds to drain. Every waiter holds a connection, so the pool (often 10) empties and unrelated endpoints time out.
+- A safe retry re-reads and re-decides, has a cap, and adds a random delay so losers do not collide again.
+</Interview>
+
+## Traps
+
+- `FOR UPDATE` outside a real transaction: the code says "lock, check, insert" and still oversells.
+- `SERIALIZABLE` with no retry: no oversell, but `40001` reaches customers as a 500.
+- Inconsistent lock order causes deadlocks (`40P01`). Lock in a fixed order, such as by ascending id; longer timeouts do not help.
+- Uncapped retries without jitter cause a retry storm: throughput falls as load rises.

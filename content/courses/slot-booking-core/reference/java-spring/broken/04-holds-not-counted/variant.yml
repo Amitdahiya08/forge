@@ -1,0 +1,4 @@
+description: Holds are stored but not counted as taken seats, so a held seat still shows as free and can be booked.
+stage: holds-with-expiry
+expect: fail
+message_includes: "A held seat is not free"

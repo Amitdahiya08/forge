@@ -1,0 +1,5 @@
+description: book() calls a @Transactional method on `this`, so Spring's proxy is bypassed, every statement auto-commits, and the FOR UPDATE lock is released immediately.
+stage: no-oversell
+expect: fail
+runs: 3
+message_includes: "it oversold by"

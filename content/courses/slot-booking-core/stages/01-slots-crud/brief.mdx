@@ -1,0 +1,80 @@
+## Scenario
+
+Slot sells seats on time-slotted experiences: a 09:00 harbour tour, an 18:00 night kayak. Operations staff need to publish slots before anyone can book them. Today that happens in a spreadsheet that someone copies into the website by hand, and last week a tour went live with capacity `0` because a cell was empty. Your first job is the service that stores slots and refuses nonsense.
+
+## Contract
+
+Your service listens on the port in `PORT` and creates its own tables when it starts: **every Forge run starts with an empty database**.
+
+<Java>
+
+Use `JDBC_DATABASE_URL`, `DATABASE_USERNAME` and `DATABASE_PASSWORD` to connect.
+
+</Java>
+
+<Python>
+
+Connect with `DATABASE_URL`, a `postgres://` URL. Forge also sets `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD` and `PGDATABASE`.
+
+</Python>
+
+All request and response bodies are JSON.
+
+**`POST /slots`** creates a slot.
+
+```json
+{ "experienceName": "Harbour tour", "startsAt": "2031-01-11T09:00:00Z", "capacity": 12 }
+```
+
+| Case | Response |
+|---|---|
+| Valid | `201`, body is the slot (below) |
+| `experienceName` missing or blank | `400` |
+| `capacity` missing, or less than 1 | `400` |
+| `startsAt` missing, or not an ISO-8601 date-time with an offset | `400` |
+
+A slot in a response has these fields:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | string or number | Your choice of identifier |
+| `experienceName` | string | As sent |
+| `startsAt` | string | The same instant as sent, ISO-8601 with an offset (`Z` or `+05:30`) |
+| `capacity` | number | As sent |
+
+Extra fields are allowed.
+
+**`GET /slots/{id}`** returns `200` with the slot, or `404` if there is no slot with that id.
+
+**`GET /slots?experienceName={name}`** returns `200` with a JSON array of every slot for that experience, earliest `startsAt` first.
+
+## Not specified
+
+- The table layout, column types, and how the schema is created at start-up (plain SQL, a migration tool, your framework's ORM; your call).
+- The id type and how ids are generated.
+- The error response body. Only the status code is checked.
+
+<Java>
+
+- Code structure and libraries. The starter has Spring Web MVC, Spring JDBC and the Postgres driver; add or swap what you like.
+
+</Java>
+
+<Python>
+
+- Code structure and libraries. The starter has Django, psycopg 3 and gunicorn, run through uv; add or swap what you like.
+
+</Python>
+
+## Done when
+
+- A valid slot is created with `201`, and reading it back returns the same name, capacity and instant.
+- An unknown id returns `404`.
+- Each of these is rejected with `400`: capacity `0`, a negative capacity, no `experienceName`, a blank `experienceName`, no `startsAt`, and `startsAt` of `"next tuesday"`.
+- Listing by `experienceName` returns only that experience's slots, earliest first, even when they were created in a different order.
+
+## Think about
+
+- If the database already refuses `capacity = 0`, what does your client see when it tries? Is that the answer you want an API client to get?
+- The tests send `2031-01-11T09:00:00Z`. What would your code store if it received `2031-01-11T14:30:00+05:30`, and would it come back as the same instant?
+- Which query will run most often once customers arrive, and does your schema help it?

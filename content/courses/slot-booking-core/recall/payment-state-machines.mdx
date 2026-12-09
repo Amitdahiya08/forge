@@ -1,0 +1,29 @@
+---
+gist: A payment is a state machine with UNKNOWN as a real outcome; a stored provider idempotency key and conditional transitions make the response, webhooks, timeouts and the reconciler safe in any order.
+---
+
+## Remember
+
+- States: CREATED, PENDING, UNKNOWN, SUCCEEDED, FAILED. SUCCEEDED and FAILED are terminal; a refund is a new record.
+- Write PENDING before calling the provider, so a crash mid-call leaves evidence.
+- A timeout, reset connection or `500` does not tell you whether money moved. Record UNKNOWN unless the provider documents that the error means no charge (here, `503`).
+- Generate the provider idempotency key once, store it on the payment row before the first call, and send it on every attempt. Never switch keys until the original is resolved.
+- Webhooks are at-least-once, unordered, and can beat the HTTP response. Dedupe with `insert into provider_events ... on conflict do nothing returning event_id`.
+- Every writer transitions conditionally: `... where id = ? and status in ('PENDING', 'UNKNOWN')`. 0 rows means "already decided".
+- A reconciler resolves UNKNOWN rows older than a minute, by your reference or a same-key retry. Alert on rows that stay UNKNOWN.
+
+## Interview focus
+
+<Interview>
+- After a timeout: record UNKNOWN, keep the key, resolve later. UNKNOWN folded into FAILED invites a second charge; folded into SUCCEEDED, it gives the service away.
+- Why `where status = ...` when event ids are deduped: dedupe only stops one event being applied twice. The response, timeout handler, reconciler and other events still race on the row.
+- Webhook first, response second: the response handler's conditional update gets 0 rows and treats the payment as succeeded. No error, no second charge.
+</Interview>
+
+## Traps
+
+- A key created in memory just before the call dies with the process. The reconciler's retry uses a new key and charges twice.
+- An update by id alone moves a payment backwards: a late timeout handler overwrites SUCCEEDED with UNKNOWN.
+- A timeout treated as a decline, then a user retry with a fresh key: two charges seconds apart.
+- No reconciler: UNKNOWN rows climb during every provider incident and never fall.
+- A webhook endpoint that answers non-`2xx` for duplicates or unknown references gets redelivered.

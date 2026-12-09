@@ -1,0 +1,4 @@
+description: Over-limit requests get 429 but no Retry-After header, so clients cannot tell when to try again.
+stage: hold-rate-limit
+expect: fail
+message_includes: "A 429 must carry a Retry-After header"

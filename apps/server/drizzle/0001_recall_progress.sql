@@ -1,0 +1,1 @@
+ALTER TABLE `lesson_progress` ADD `recall_reviewed_at` text;

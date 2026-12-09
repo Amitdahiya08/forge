@@ -1,0 +1,19 @@
+direction: >-
+  Booking needs three facts: the slot exists, how many seats it has, and how many are already taken.
+  Check each failure case in the contract against the order your code does things, and make sure a
+  rejected request does not write anything.
+approach: >-
+  Do the check and the insert in one transaction: look the slot up (404 if absent), count its
+  bookings (or read a counter), and only insert when count < capacity, otherwise answer 409. Compute
+  remaining from the same numbers so GET /slots/{id} and booking agree. This stage is graded on
+  one-at-a-time behaviour; the concurrency note at the end is the next stage's problem.
+pseudocode: |-
+  POST /slots/{id}/bookings:
+    if userId is missing or blank: respond 400
+    begin transaction
+      read the slot's capacity; if there is no slot: respond 404
+      count bookings for the slot
+      if count >= capacity: respond 409
+      insert the booking
+    commit; respond 201 with id, slotId, userId
+  GET /slots/{id}: the slot plus remaining = capacity - count of its bookings

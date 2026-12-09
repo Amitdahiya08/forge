@@ -1,0 +1,4 @@
+description: POST /slots returns the default 200 OK instead of 201 Created.
+stage: slots-crud
+expect: fail
+message_includes: "Creating a slot with POST /slots should return 201 Created. Expected 201 Created; got 200 OK."

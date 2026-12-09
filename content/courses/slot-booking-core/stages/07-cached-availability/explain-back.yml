@@ -1,0 +1,25 @@
+questions:
+  - question: >-
+      You cache a read-heavy value with cache-aside in Redis. Walk through the read and write paths, why
+      you delete rather than update the key on write, and what race remains after you do.
+    rubric:
+      - Read path is GET, on a miss read the database, then SET with a TTL
+      - Write path commits to the database first and deletes the key after the commit, not before
+      - Deletes give the same result in any order, while concurrent SETs of new values can land out of order
+      - A reader that read the old row before the write can SET it after the delete, so a stale value survives
+      - The TTL bounds every missed or raced invalidation, and a version check on the fill can close the race
+    misconception: >-
+      "Invalidating on every write makes the cache always correct": a fill that started before the write
+      can land after the delete, so a TTL is still required.
+  - question: >-
+      A hot key expires and a thousand requests across several instances miss it at the same moment. What
+      happens, and how do you keep the database from being flooded?
+    rubric:
+      - Without protection every miss queries the database for the same value, a cache stampede
+      - Single-flight or request coalescing shares one load per key within an instance
+      - A short Redis lock with SET NX PX lets one caller across all instances load, with losers waiting and re-reading the cache
+      - The lock needs an expiry so a crashed holder cannot block the key, and a token-checked release
+      - Early refresh or TTL jitter avoids many requests seeing the miss at all
+    misconception: >-
+      "An in-process lock is enough": it coalesces requests within one process only, so each instance still
+      sends its own query.

@@ -1,0 +1,61 @@
+---
+title: Start here
+summary: What you are building, how each chapter works, and what to do when a test fails.
+---
+
+## What you are building
+
+You are building **Slot**, a booking service. Other programs, such as a website or a mobile app, send it requests over HTTP: "create a slot for the 09:00 harbour tour", "book one seat for this user". Slot answers with a status code (`201` for created, `409` for "no seats left") and a JSON body. There are no screens to build. Your code decides who gets a seat and stores the answer in a Postgres database.
+
+Each chapter fixes a problem real booking systems have: two customers getting the last seat, a retried request booking twice, a payment that never reports back.
+
+## How a chapter works
+
+1. **Read the lesson.** It takes 10 to 15 minutes. You do not need every detail on the first read.
+2. **Read the stage brief.** The "Contract" section lists exactly what your service must do: the paths, the status codes and the fields. The tests check only that list.
+3. **Write code** in your workspace.
+4. **Press Run tests** on the stage page. Forge builds your code, starts it with an empty database, and sends it requests.
+5. **Read the result.** If something failed, fix it and run again.
+6. **When the stage passes, go through the recall notes.** They take two minutes and help you keep what you learned.
+
+Every run also repeats the earlier stages, so a change that breaks an old chapter shows up at once.
+
+## Your tools
+
+- **Workspace folder**: your own copy of the starter project, at `~/forge-workspace/slot` by default. Create it once in Settings with **Create workspace**. All your code goes here.
+- **Editor**: open the workspace folder in the editor you use for code.
+- **Terminal**: optional, since the Run tests button does the same work. In the workspace, `forge test` builds and tests your service (run `npm run link-cli` in the Forge folder once to get the `forge` command).
+- **Docker**: Docker Desktop must be running. Forge uses it to start Postgres, Redis and the other helpers your service talks to. You do not write any Docker files.
+- **git**: optional. The workspace is your own repository. Commit after each passing stage so you can always go back to working code.
+
+<Java>
+
+Your code lives in `src/main/java/dev/slot/`; `HealthController.java` shows a working endpoint to copy the shape of. `./build.sh` compiles it with Maven. You need JDK 25.
+
+</Java>
+
+<Python>
+
+Your code lives in `slot/`: paths go in `urls.py`, handlers in `views.py`, tables in `models.py`. After changing a model, run `uv run python manage.py makemigrations` and keep the files it writes. uv installs Python and Django for you.
+
+</Python>
+
+## When a test fails
+
+The tests stop at the first failure, so fix one failure at a time, from the top. Each failure tells you three things:
+
+- **What was expected**, for example "should return 201 Created".
+- **What came back**, for example "got 404".
+- **Which request** showed it: the method, the path and the body Forge sent, and your service's reply.
+
+Compare the request with the brief's contract, then find the code that handled it. Common cases:
+
+- `404` on every request to a path usually means you have not written that endpoint yet.
+- A `5xx` means your service threw an error. The lines marked `[service]` show the stack trace; read it from the top.
+- `[build]` lines with errors mean your code did not build, so no test ran.
+
+Change one thing, run again, and check that the message changed.
+
+## When a word is new
+
+Lessons use words like *transaction* or *TTL*. Select any text in Forge and press **Ask ChatGPT**: it opens a new tab with a simple explanation. Each chapter's beginner notes also define the few words most likely to stop you.

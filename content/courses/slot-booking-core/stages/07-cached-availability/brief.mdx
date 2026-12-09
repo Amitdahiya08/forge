@@ -1,0 +1,35 @@
+## Scenario
+
+The slot page polls availability every few seconds, and a popular slot is viewed thousands of times for every booking. Postgres spends most of its time answering "how many seats are left?" for the same few slots. When a booking changes the answer, every open page asks again at once, and the database briefly drowns. Serve availability from Redis without ever showing a wrong number after a change.
+
+## Contract
+
+Everything from the previous stages still holds, plus:
+
+- `GET /slots/{id}` is served from a cache in Redis (at **`REDIS_URL`**) when it can be. Keep the cache in Redis rather than in memory: in production several copies of the service run and must agree.
+- **Exact after writes.** Immediately after any change made through your API (a booking, a hold, a confirmation, a payment outcome), the next `GET /slots/{id}` shows the new `remaining`. Holds that expire still free their seat within 2 seconds, as in the holds stage.
+- **Cache hits do not touch the database.** Repeated reads of a slot whose answer has not changed send (almost) no statements to Postgres.
+- **No stampede.** When many requests for the same slot miss the cache at the same moment, the database answers the question about once, not once per request.
+
+Forge observes this by counting the SQL statements your service sends to Postgres (from Postgres's own statistics) and by looking for keys in Redis.
+
+## Not specified
+
+- Key names, value format, and TTLs.
+- Whether writes delete the cached entry or update it.
+- How you stop a stampede: a short lock in Redis, coalescing requests inside the service, refreshing early, or something else.
+- Whether the slot list endpoint is cached.
+
+## Done when
+
+The test runs **3 times**, and every run must pass:
+
+- After a read, a booking, a hold and a confirmation, each following `GET /slots/{id}` shows the exact `remaining`.
+- After a slot is read once, Redis holds at least one key, and 20 more reads of it send at most 4 statements to Postgres (background jobs you run may add a few).
+- With Postgres slowed by 300 ms, 50 simultaneous reads of a slot whose entry was just invalidated by a booking all return the correct `remaining`, while sending at most 10 statements to Postgres.
+
+## Think about
+
+- A read misses, loads `remaining = 3` from Postgres, and is slow to write it to Redis. Meanwhile a booking commits and deletes the key. What ends up in the cache?
+- How long can an entry live, given that holds expire on their own without any write?
+- What should `GET /slots/{id}` do when Redis is down?

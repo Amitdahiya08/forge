@@ -1,0 +1,40 @@
+---
+gist: With cache-aside, the application reads Redis, fills it on a miss and deletes the key after commit. Every key gets a TTL because invalidation will be missed, and one loader per key stops a stampede.
+---
+
+## Remember
+
+- Read: `GET`; on a miss, read the database and `SET key value EX ttl`. Write: commit, then `DEL key`.
+- Delete, not set, on write: two `SET`s can land in the opposite order to their commits; two `DEL`s cannot disagree.
+- Delete after commit, or a reader can cache the old row first.
+- Every key gets a TTL with jitter. It bounds how long any missed invalidation lasts.
+- Stampede defences: single-flight per instance (ten instances still send ten queries); a Redis lock `SET lock:key token NX PX 3000`; early refresh when `PTTL` runs low.
+- Release the lock with a compare-and-delete Lua script on your token. Your lock may have expired and been taken by someone else.
+- `keyspace_hits` counts every key lookup, including `PTTL` and script reads. Measure hit rate in the application.
+
+<Java>
+
+- `@TransactionalEventListener` runs `AFTER_COMMIT` by default: a natural place for the `DEL`.
+
+</Java>
+
+<Python>
+
+- `transaction.on_commit()` runs its callback after commit: a natural place for the `DEL`.
+
+</Python>
+
+## Interview focus
+
+<Interview>
+- The race that remains: reader A misses and reads the old row, writer B commits and deletes, A then `SET`s the old value. Only the TTL, or a version check on the fill, bounds it.
+- Hot key, ten instances: one loader wins the `NX PX` lock; the rest wait briefly and re-read, so the database runs about one query. If two slip through, you get two queries, so never let this lock guard a decision like "a seat is free".
+- Redis down: fall through to the database with a short timeout, a circuit breaker and a cap on concurrent fallbacks, or a cache outage becomes a database stampede.
+</Interview>
+
+## Traps
+
+- No TTL plus one missed invalidation: the old price is served indefinitely (`TTL` returns `-1`).
+- Releasing the lock with a plain `DEL`: a slow loader deletes the next caller's lock.
+- Keys filled together expire together: database spikes on the TTL's rhythm.
+- An availability TTL that outlives the next hold expiry keeps a freed seat looking taken.

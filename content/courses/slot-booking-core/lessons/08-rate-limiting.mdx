@@ -1,0 +1,187 @@
+---
+title: Rate limiting that holds under concurrency
+summary: "Fixed windows, sliding windows and token buckets, how to make each one atomic in Redis, and how to say no with 429."
+minutes: 14
+interview_signal: rate-limiter
+---
+
+## Why it matters
+
+A login endpoint allows five attempts per IP per minute. The check reads a counter, compares it with five, and increments it. A password-guessing script sends twenty requests at once, every request reads the counter before any has incremented it, and nineteen get through. The limit looked right in code review and in a sequential test, and it does nothing against the one client it exists for. A rate limiter is a concurrency problem first and an algorithm second.
+
+## The idea
+
+A rate limiter answers one question per request: has this caller (a user, an IP, an API key) used up its allowance? Four algorithms answer it with different memory and accuracy.
+
+**Fixed window.** One counter per caller per window, for example per calendar minute: key `rl:login:<ip>:<minute number>`. Increment, compare with the limit, and let the key expire with the window. It is one integer per caller and very cheap. Its flaw is the **boundary burst**: with a limit of 5 per minute, a client can send 5 requests at 12:00:59 and 5 more at 12:01:00, which is 10 in one second, twice the intended rate.
+
+**Sliding window log.** Store a timestamp for each accepted request, for example in a Redis sorted set scored by time. On each request, remove entries older than the window, count the rest, and accept if the count is under the limit. It is exact, with no boundary burst, but memory grows with the limit: a limit of 1,000 per hour stores up to 1,000 entries per caller.
+
+**Sliding window counter.** Keep the fixed-window counters for the current and previous windows, and estimate the count over the last full window as `current + previous × (fraction of the previous window still inside it)`. Twenty seconds into a minute, two thirds of the previous minute still count. It uses two integers, smooths the boundary burst, and is an approximation that assumes requests were spread evenly across the previous window.
+
+**Token bucket.** Each caller has a bucket holding up to `capacity` tokens, refilled at `rate` tokens per second. A request takes one token or is refused. You do not need a timer: store the token count and the time of the last update, and on each request add `elapsed × rate`, capped at capacity. A full bucket allows a burst of `capacity` requests, after which requests are accepted at `rate`. Two numbers per caller, and the policy maps directly onto product language: "a burst of 10, then 2 per second". When a request is refused, the bucket also tells you exactly when the next token arrives, which is what `Retry-After` needs.
+
+**Why check-then-increment races.** Any limiter that reads state, decides in application code and writes back has the same window as the lost update in a database:
+
+```mermaid
+sequenceDiagram
+    participant A as Request A
+    participant R as Redis
+    participant B as Request B
+    A->>R: GET counter
+    R-->>A: 4 (under 5, allow)
+    B->>R: GET counter
+    R-->>B: 4 (under 5, allow)
+    A->>R: INCR counter
+    R-->>A: 5
+    B->>R: INCR counter
+    R-->>B: 6
+    Note over A,B: both allowed, limit exceeded
+```
+
+Redis runs each command one at a time, so a single command is atomic. Make the decision depend on the result of one atomic step instead of a separate read:
+
+- **Fixed window:** `INCR` first, then compare the returned value with the limit. Whoever gets 6 is refused, however many arrive at once. Set the expiry with `EXPIRE key 60 NX` (Redis 7 and later), which sets a TTL only if the key has none. If the process dies between `INCR` and `EXPIRE`, the key never expires and the caller is locked out; wrap both in `MULTI`/`EXEC` or a script.
+- **Sliding log, sliding counter, token bucket:** these need a read, some arithmetic and a write. Put all of it in a Lua script run with `EVAL`. Redis runs a script atomically: no other command runs while it executes. A `MULTI`/`EXEC` transaction cannot do this, because commands inside it are queued and cannot use each other's results to decide.
+
+**Saying no.** RFC 6585 defines `429 Too Many Requests` and says the response may include `Retry-After`. RFC 9110 defines `Retry-After` as either an HTTP date or a non-negative whole number of seconds. Compute it from the limiter (for a token bucket, the time until the next token, rounded up), so a well-behaved client waits exactly long enough. A refused request must not consume allowance, or a client that retries too early is punished forever.
+
+**Per-instance or shared.** A limiter in each instance's memory is fast and needs no network, but with four instances behind a load balancer a caller gets four times the limit, and the number changes whenever you scale. A shared limiter in Redis enforces one number across all instances, at the cost of a network round trip and a new dependency. Decide in advance what happens when Redis is unreachable: **fail open** (allow, and accept abuse for the duration) suits a fairness limit; **fail closed** (refuse) suits a limit that protects something expensive.
+
+## Worked example
+
+Limiting login attempts per IP, then API calls per key, against Redis 8 (`redis:8-alpine`, server 8.12.0).
+
+**The race, measured.** Twenty concurrent shell clients each ran a check-then-increment against an empty counter: `redis-cli GET`, compare with 5 in the shell, then `redis-cli INCR`. Then twenty ran the atomic version: `redis-cli INCR`, and compare the returned value with 5. Counting the outcomes:
+
+```text
+naive
+  19 allowed
+   1 denied
+atomic
+   5 allowed
+  15 denied
+```
+
+**Fixed window with an expiry.** The key carries the minute number. The second `EXPIRE ... NX` returns 0 because the key already has a TTL, so the window is not extended:
+
+```text
+127.0.0.1:6379> INCR rl:login:203.0.113.7:29436120
+(integer) 1
+127.0.0.1:6379> EXPIRE rl:login:203.0.113.7:29436120 60 NX
+(integer) 1
+127.0.0.1:6379> INCR rl:login:203.0.113.7:29436120
+(integer) 2
+127.0.0.1:6379> EXPIRE rl:login:203.0.113.7:29436120 60 NX
+(integer) 0
+127.0.0.1:6379> TTL rl:login:203.0.113.7:29436120
+(integer) 60
+```
+
+The same two commands as one transaction, so a crash cannot separate them:
+
+```text
+127.0.0.1:6379> MULTI
+OK
+127.0.0.1:6379> INCR rl:login:198.51.100.4:29436121
+QUEUED
+127.0.0.1:6379> EXPIRE rl:login:198.51.100.4:29436121 60 NX
+QUEUED
+127.0.0.1:6379> EXEC
+1) (integer) 1
+2) (integer) 1
+```
+
+**Sliding window log.** Three attempts are recorded, in milliseconds. At time 1795608065000 with a 60-second window, everything at or before 1795608005000 is dropped and the rest counted:
+
+```text
+127.0.0.1:6379> ZADD log:login:203.0.113.7 1795608000000 a1 1795608020000 a2 1795608050000 a3
+(integer) 3
+127.0.0.1:6379> ZREMRANGEBYSCORE log:login:203.0.113.7 -inf 1795608005000
+(integer) 1
+127.0.0.1:6379> ZCARD log:login:203.0.113.7
+(integer) 2
+```
+
+Two attempts remain inside the window, under a limit of 3, so this one is allowed and added. Run as separate commands, these three steps race like the counter; in production they go in one script.
+
+**Token bucket in Lua.** Capacity and rate are arguments; the script uses Redis's own clock, so instances with drifting clocks agree:
+
+```text
+-- bucket.lua: KEYS[1] bucket, ARGV[1] capacity, ARGV[2] tokens per second
+local capacity, rate = tonumber(ARGV[1]), tonumber(ARGV[2])
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local state = redis.call('HMGET', KEYS[1], 'tokens', 'ts')
+local tokens = tonumber(state[1]) or capacity
+local ts = tonumber(state[2]) or now
+tokens = math.min(capacity, tokens + (now - ts) * rate / 1000)
+local allowed, retry_ms = 0, 0
+if tokens >= 1 then
+  tokens = tokens - 1
+  allowed = 1
+else
+  retry_ms = math.ceil((1 - tokens) * 1000 / rate)
+end
+redis.call('HSET', KEYS[1], 'tokens', tostring(tokens), 'ts', now)
+redis.call('PEXPIRE', KEYS[1], math.ceil(capacity * 1000 / rate) + 1000)
+return {allowed, math.floor(tokens), retry_ms}
+```
+
+Five calls in quick succession for API key `key-7`, with capacity 3 and 1 token per second. Each reply is allowed, whole tokens left, and milliseconds until the next token:
+
+```bash
+for i in 1 2 3 4 5; do
+  redis-cli --no-raw --eval /tmp/bucket.lua bucket:api:key-7 , 3 1
+done
+```
+
+```text
+1) (integer) 1
+2) (integer) 2
+3) (integer) 0
+1) (integer) 1
+2) (integer) 1
+3) (integer) 0
+1) (integer) 1
+2) (integer) 0
+3) (integer) 0
+1) (integer) 0
+2) (integer) 0
+3) (integer) 884
+1) (integer) 0
+2) (integer) 0
+3) (integer) 848
+```
+
+The burst of 3 passes. The fourth call is refused with 884 ms to wait, which becomes `Retry-After: 1`. A call 1.2 seconds later was allowed again, and `HGETALL bucket:api:key-7` showed the fractional remainder:
+
+```text
+1) "tokens"
+2) "0.445"
+3) "ts"
+4) "1795608383869"
+```
+
+The `PEXPIRE` deletes idle buckets once they would be full again, so memory stays proportional to active callers.
+
+## How it fails in production
+
+**A limit that leaks under bursts.** Check-then-increment, or a sliding log run as separate commands, holds in sequential tests and leaks under concurrent requests from one client. The symptom is an abusive client with far more accepted requests than the limit, in bursts of near-identical timestamps.
+
+**Counters that never expire.** `INCR` succeeded and `EXPIRE` never ran, or every request refreshed the TTL. A user is refused long after they stopped; `TTL` on their key returns `-1`, or a value that resets with each attempt. Support tickets say "locked out for hours".
+
+**A limit that scales with your fleet.** An in-memory limiter on each instance lets a client through at N times the limit, and the effective limit changes during autoscaling. You see per-caller accepted rates that are multiples of the configured value.
+
+## What interviewers probe
+
+- Compare a fixed window, a sliding window counter and a token bucket. Which would you pick for "a burst of 10, then 2 per second", and why?
+- Your limiter does `GET`, compares, then `INCR`. Show how it fails, and make it atomic in two different ways.
+- Why can `MULTI`/`EXEC` make `INCR` and `EXPIRE` atomic but not a token bucket?
+- Redis is unreachable. Does your limiter fail open or closed, and how would you decide?
+
+## Sources
+
+- Redis documentation, [INCR](https://redis.io/docs/latest/commands/incr/): the rate limiter patterns, `MULTI`/`EXEC` around `INCR` and `EXPIRE`, and the race fixed by moving the logic into a Lua script.
+- Redis documentation, [Scripting with Lua](https://redis.io/docs/latest/develop/programmability/eval-intro/): scripts run atomically, blocking all other server activity while they execute.
+- [RFC 6585, section 4](https://www.rfc-editor.org/rfc/rfc6585.html#section-4) defines 429 Too Many Requests with an optional `Retry-After`, and [RFC 9110, section 10.2.3](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3) defines `Retry-After` as an HTTP date or a number of seconds.

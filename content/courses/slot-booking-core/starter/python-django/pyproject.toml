@@ -1,0 +1,14 @@
+[project]
+name = "slot"
+version = "0.1.0"
+description = "Slot, the booking service you build in the Forge course Booking core under contention."
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "django==6.1.4",
+    "psycopg[binary,pool]==3.3.10",
+    "gunicorn==27.0.1",
+    "redis==8.2.0",
+]
+
+[tool.uv]
+package = false

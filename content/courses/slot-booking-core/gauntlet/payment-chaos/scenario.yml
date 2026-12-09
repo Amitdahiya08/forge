@@ -1,0 +1,32 @@
+slug: payment-chaos
+name: Payment chaos
+description: >-
+  Customers book across five slots for 30 seconds while the payment provider misbehaves at random:
+  it fails, takes the money and drops the connection, answers slowly, declines cards and sends duplicate
+  webhooks. Your service is killed twice mid-traffic. Every charge must end with exactly one booking or a
+  refund, nobody is charged twice, and no payment is left pending.
+slo: { p99_ms: 3000, error_rate_max: 0.08 }
+setup: { slots: 5, capacity: 40 }
+load: { script: load.js, vus: 80, duration: 30s }
+payment_faults:
+  seed: 20261125
+  decline: 0.1
+  error: 0.15
+  drop: 0.1
+  delay: 0.15
+  delay_ms: [300, 2500]
+  duplicate_webhook: 0.3
+faults:
+  - { type: kill_service, at: 10s, restart_after: 1s }
+  - { type: kill_service, at: 22s, restart_after: 1s }
+invariants:
+  file: invariants.ts
+  list:
+    - name: no-oversell
+      description: No slot ever has more bookings than seats. Harm prevented, customers turned away at the door after paying.
+    - name: charged-at-most-once
+      description: No payment was ever charged more than once, even if the extra charge was refunded later (the customer still saw two charges). Harm prevented, double charges.
+    - name: every-charge-has-one-booking
+      description: Every succeeded charge belongs to a SUCCEEDED payment with exactly one booking. Harm prevented, customers who paid but have no seat.
+    - name: no-stuck-payments
+      description: After the load and one reconcile pass, no payment is still PENDING. Harm prevented, seats blocked by holds that never finish.

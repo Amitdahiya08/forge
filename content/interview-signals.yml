@@ -1,0 +1,96 @@
+# Companies a public page reports asking about a topic in interviews.
+#
+# Shown as one quiet line under a lesson's title ("Reported in interviews at ...")
+# on the few lessons whose frontmatter sets `interview_signal: <topic>`. Keep it
+# rare: the line only means something if most lessons do not have it.
+#
+# Rules: every company needs a page that names it for this question, and the
+# exact quote. These pages are candidate reports (Hello Interview community
+# questions, checked 2026-12-09), not official company sources, and the lists
+# change over time. Do not add a company from memory or a search snippet.
+topics:
+  - topic: ticket-booking
+    label: Design a ticket booking system
+    companies:
+      - name: Meta
+        source_url: https://www.hellointerview.com/premium/questions/cm4szwvht003pnqlrkhad2xjd
+        quote: "Design a Ticket Booking System system design interview question from Meta, Google, Amazon, and 2 other companies."
+      - name: Google
+        source_url: https://www.hellointerview.com/premium/questions/cm4szwvht003pnqlrkhad2xjd
+        quote: "Design a Ticket Booking System system design interview question from Meta, Google, Amazon, and 2 other companies."
+      - name: Amazon
+        source_url: https://www.hellointerview.com/premium/questions/cm4szwvht003pnqlrkhad2xjd
+        quote: "Design a Ticket Booking System system design interview question from Meta, Google, Amazon, and 2 other companies."
+
+  - topic: payment-system
+    label: Design a payment system
+    companies:
+      - name: OpenAI
+        source_url: https://www.hellointerview.com/community/questions/payment-batch-processing/cmavpegdk0067ad08ujhdbrjk
+        quote: "Design a Payment System system design interview question from OpenAI, Adyen, checkout, and 2 other companies."
+      - name: Adyen
+        source_url: https://www.hellointerview.com/community/questions/payment-batch-processing/cmavpegdk0067ad08ujhdbrjk
+        quote: "Design a Payment System system design interview question from OpenAI, Adyen, checkout, and 2 other companies."
+      - name: Checkout.com
+        source_url: https://www.hellointerview.com/community/questions/payment-batch-processing/cmavpegdk0067ad08ujhdbrjk
+        quote: "Design a Payment System system design interview question from OpenAI, Adyen, checkout, and 2 other companies."
+
+  - topic: rate-limiter
+    label: Design a rate limiter
+    companies:
+      - name: Oracle
+        source_url: https://www.hellointerview.com/community/questions/distributed-rate-limiter/cm6i9mhd800nz41cd0xx20r8p
+        quote: "Design a Rate Limiter system design interview question from Oracle, Microsoft, Pinterest, and 2 other companies."
+      - name: Microsoft
+        source_url: https://www.hellointerview.com/community/questions/distributed-rate-limiter/cm6i9mhd800nz41cd0xx20r8p
+        quote: "Design a Rate Limiter system design interview question from Oracle, Microsoft, Pinterest, and 2 other companies."
+      - name: Pinterest
+        source_url: https://www.hellointerview.com/community/questions/distributed-rate-limiter/cm6i9mhd800nz41cd0xx20r8p
+        quote: "Design a Rate Limiter system design interview question from Oracle, Microsoft, Pinterest, and 2 other companies."
+
+  - topic: distributed-cache
+    label: Design a distributed cache
+    companies:
+      - name: Google
+        source_url: https://www.hellointerview.com/community/questions/distributed-cache-system/cm6d9gnep03c46hpqrwc062ir
+        quote: "Design a Distributed Cache System system design interview question from Google, Microsoft, Meta, and 2 other companies."
+      - name: Microsoft
+        source_url: https://www.hellointerview.com/community/questions/distributed-cache-system/cm6d9gnep03c46hpqrwc062ir
+        quote: "Design a Distributed Cache System system design interview question from Google, Microsoft, Meta, and 2 other companies."
+      - name: Meta
+        source_url: https://www.hellointerview.com/community/questions/distributed-cache-system/cm6d9gnep03c46hpqrwc062ir
+        quote: "Design a Distributed Cache System system design interview question from Google, Microsoft, Meta, and 2 other companies."
+
+  # Projects 2 and 4 have no lessons yet; these are ready for them.
+  - topic: notification-system
+    label: Design a notification system
+    companies:
+      - name: Airbnb
+        source_url: https://www.hellointerview.com/community/questions/notification-system-scale/cm758vf17024kalw2qn7e57xs
+        quote: "Design a Notification System system design interview question from Airbnb, Metropolis, Coupang, and 2 other companies."
+      - name: Coupang
+        source_url: https://www.hellointerview.com/community/questions/notification-system-scale/cm758vf17024kalw2qn7e57xs
+        quote: "Design a Notification System system design interview question from Airbnb, Metropolis, Coupang, and 2 other companies."
+
+  - topic: job-scheduler
+    label: Design a job scheduler
+    companies:
+      - name: Robinhood
+        source_url: https://www.hellointerview.com/community/questions/job-scheduler-cron-history/cm7w828yv00sejmejlmofwtvp
+        quote: "Design a Job Scheduler system design interview question from Robinhood, LinkedIn, DoorDash, and 2 other companies."
+      - name: LinkedIn
+        source_url: https://www.hellointerview.com/community/questions/job-scheduler-cron-history/cm7w828yv00sejmejlmofwtvp
+        quote: "Design a Job Scheduler system design interview question from Robinhood, LinkedIn, DoorDash, and 2 other companies."
+      - name: DoorDash
+        source_url: https://www.hellointerview.com/community/questions/job-scheduler-cron-history/cm7w828yv00sejmejlmofwtvp
+        quote: "Design a Job Scheduler system design interview question from Robinhood, LinkedIn, DoorDash, and 2 other companies."
+
+  - topic: ai-agent
+    label: Design an AI agent or assistant
+    companies:
+      - name: Expedia
+        source_url: https://www.hellointerview.com/community/questions/hotel-concierge-agent/cmqzq090900iq08adwjraz5bw
+        quote: "Design an AI-powered hotel concierge agent ml system design interview question from Expedia."
+      - name: Robinhood
+        source_url: https://www.hellointerview.com/community/questions/order-management-assistant/cmmlcpcr40b5y0fadtiamz5er
+        quote: "Design an Order Management AI Assistant ml system design interview question from Oracle and Robinhood."

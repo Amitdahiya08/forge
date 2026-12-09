@@ -1,0 +1,230 @@
+---
+title: Cache-aside, invalidation and stampedes
+summary: "Serving reads from Redis without serving stale data, and without letting one expired key flood the database."
+minutes: 14
+interview_signal: distributed-cache
+---
+
+## Why it matters
+
+Picture a product page whose price is read 2,000 times a second, almost all from Redis. The key expires. Rebuilding it takes a 40 ms query, and every request that arrives in those 40 ms also misses and runs the same query: about 80 identical queries for one value, repeated for every hot key that expires that minute. The database sees its worst load at the moment the cache was meant to protect it. A quieter failure follows a price change: the old price is still served ten minutes later, because a slow reader put it back just after the writer cleared it. Both are bugs in how the application fills the cache, not in Redis.
+
+## The idea
+
+**Cache-aside** means the application owns the flow of data. Redis knows nothing about Postgres; your code decides when to read, fill and clear it.
+
+The read path:
+
+1. `GET key`. On a hit, return the value.
+2. On a miss, read from the database.
+3. `SET key value EX ttl`, then return.
+
+The write path:
+
+1. Write to the database and commit.
+2. Then **invalidate**: `DEL key`. The next reader refills it.
+
+Why delete instead of writing the new value into the cache? Two writers that commit price 1799 then 1699 can reach Redis in the opposite order, and the cache keeps 1799 while the database says 1699. Two deletes leave the same result in either order: no key. Updating the cache on write only works if every update carries a version and Redis refuses older ones.
+
+Delete **after** the commit, not before or inside the transaction. If you delete first, a reader can miss, read the old row before your commit lands, and cache it.
+
+<Java>
+
+In Spring, a `@TransactionalEventListener` runs in the `AFTER_COMMIT` phase by default, which is a natural place for the `DEL`.
+
+</Java>
+
+<Python>
+
+In Django, `transaction.on_commit(lambda: r.delete(key))` inside the `atomic` block runs the `DEL` after a successful commit and drops it on rollback. Called outside any block, it runs at once.
+
+</Python>
+
+Even then, one race remains. A reader that missed before the write can finish after it:
+
+```mermaid
+sequenceDiagram
+    participant A as Reader A
+    participant DB as Postgres
+    participant R as Redis
+    participant B as Writer B
+    A->>R: GET price (miss)
+    A->>DB: select price
+    DB-->>A: 1999 (old row)
+    B->>DB: update price = 1799, commit
+    B->>R: DEL price
+    A->>R: SET price 1999 EX 300
+    Note over R: stale 1999 served until the TTL ends
+```
+
+Nothing failed, and the cache is wrong. The window is short (A must read before B commits and write after B deletes), so it appears under load and rarely in testing.
+
+**The TTL is your safety net.** Every key gets one, even though you invalidate on write, because invalidation will eventually be missed: the race above, a crash between commit and `DEL`, a code path that writes without clearing, a manual SQL fix. The TTL is the upper bound on how long any of those bugs lasts. Choose it from how stale you can afford to be, and add a little random jitter so keys filled together do not expire together. To close the race itself, store a version with the value and fill only if it is newer (a small Lua script can compare and set atomically).
+
+**A cache stampede** (thundering herd) is many requests missing the same key at once and all going to the database. Three defences, usually combined:
+
+- **Single-flight per key.** Inside one instance, concurrent misses for the same key share one load: the first creates a future, the rest wait on it. This coalesces requests per process, but ten instances still send ten queries.
+- **A short Redis lock.** Across instances, the loader takes `SET lock:key token NX PX 3000`. `NX` means only one caller gets `OK`. `PX` means a crashed winner cannot block the key forever. Losers wait briefly and re-read the cache. The winner releases the lock only if it still holds it, by comparing the token, because the lock may have expired and been taken by someone else.
+- **Early refresh.** Refresh before expiry, so no one sees a miss. When a hit finds little time left (`PTTL` below a threshold), one request takes the lock and reloads in the background while everyone else is served the current value.
+
+<Python>
+
+The starter runs several gunicorn worker processes, each with its own threads, so in-process coalescing (one lock per process) still lets one request per process through to the database; the Redis lock does that work across processes and instances.
+
+</Python>
+
+**When Redis is down**, a cache read should fall through to the database, since the cache is an optimisation. But the database then receives all reads for all keys at once. Set a short client timeout, use a circuit breaker so requests stop paying that timeout once Redis is known to be down, and limit concurrent database fallbacks. Writes that could not `DEL` leave entries that may be stale when Redis returns; the TTL bounds that too.
+
+## Worked example
+
+A product price cached under `price:sku-42`, against Redis 8 (`redis:8-alpine`, server 8.12.0), after `CONFIG RESETSTAT`. The first reader misses and takes the lock; a second reader arrives while the first is loading:
+
+```text
+127.0.0.1:6379> GET price:sku-42
+(nil)
+127.0.0.1:6379> SET lock:price:sku-42 req-a NX PX 3000
+OK
+127.0.0.1:6379> SET lock:price:sku-42 req-b NX PX 3000
+(nil)
+127.0.0.1:6379> PTTL lock:price:sku-42
+(integer) 2913
+```
+
+`req-b` got `(nil)`: it does not query the database, it waits and re-reads. The lock disappears by itself in 2.9 seconds if `req-a` dies. To check that only one caller wins under real concurrency, 20 clients sent the same `SET ... NX PX 2000` in parallel:
+
+```bash
+for i in $(seq 1 20); do
+  docker exec -i forge-lesson-b-redis redis-cli --no-raw SET lock:price:sku-42 "req-$i" NX PX 2000 &
+done > nx.txt; wait; sort nx.txt | uniq -c
+```
+
+```text
+  19 (nil)
+   1 OK
+```
+
+`req-a` fills the cache, then releases the lock with a compare-and-delete script, as the Redis `SET` documentation recommends. A release by the wrong token deletes nothing:
+
+```text
+127.0.0.1:6379> SET price:sku-42 1999 EX 300
+OK
+127.0.0.1:6379> EVAL "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end" 1 lock:price:sku-42 req-b
+(integer) 0
+127.0.0.1:6379> EVAL "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end" 1 lock:price:sku-42 req-a
+(integer) 1
+127.0.0.1:6379> GET price:sku-42
+"1999"
+127.0.0.1:6379> TTL price:sku-42
+(integer) 300
+```
+
+Now the server's counters:
+
+```text
+$ redis-cli INFO stats | grep -E "keyspace_(hits|misses)"
+keyspace_hits:5
+keyspace_misses:1
+```
+
+Only one cache read actually hit, yet Redis counts five: `keyspace_hits` counts every successful key lookup, including `PTTL`, `TTL` and the `GET` inside each script. Use these counters for a server-wide trend, and measure the cache's real hit rate in the application, per cache name, as hits / (hits + misses).
+
+<Java>
+
+The same read path in Spring Data Redis (shown as code, not run):
+
+```java
+public long price(String sku) throws InterruptedException {
+    String key = "price:" + sku, lockKey = "lock:" + key;
+    String cached = redis.opsForValue().get(key);
+    if (cached != null) return Long.parseLong(cached);
+
+    String token = UUID.randomUUID().toString();
+    if (Boolean.TRUE.equals(redis.opsForValue()
+            .setIfAbsent(lockKey, token, Duration.ofSeconds(3)))) {      // SET NX PX
+        try {
+            long p = priceRepository.load(sku);                           // the one DB query
+            redis.opsForValue().set(key, Long.toString(p), ttlWithJitter());
+            return p;
+        } finally {
+            redis.execute(UNLOCK, List.of(lockKey), token);              // compare-and-delete
+        }
+    }
+    for (int i = 0; i < 20; i++) {                                        // losers wait for the fill
+        Thread.sleep(25);
+        cached = redis.opsForValue().get(key);
+        if (cached != null) return Long.parseLong(cached);
+    }
+    return priceRepository.load(sku);                                     // gave up waiting
+}
+```
+
+</Java>
+
+<Python>
+
+The same read path with redis-py (shown as code, not run):
+
+```python
+def price(sku):
+    key, lock_key = f"price:{sku}", f"lock:price:{sku}"
+    cached = r.get(key)
+    if cached is not None:
+        return int(cached)
+
+    token = uuid.uuid4().hex
+    if r.set(lock_key, token, nx=True, px=3000):          # SET NX PX
+        try:
+            p = load_price(sku)                           # the one DB query
+            r.set(key, p, ex=ttl_with_jitter())
+            return p
+        finally:
+            unlock(keys=[lock_key], args=[token])         # compare-and-delete
+    for _ in range(20):                                   # losers wait for the fill
+        time.sleep(0.025)
+        cached = r.get(key)
+        if cached is not None:
+            return int(cached)
+    return load_price(sku)                                # gave up waiting
+```
+
+`unlock` is the compare-and-delete Lua script, loaded once with `r.register_script(...)`.
+
+</Python>
+
+<Callout type="warn" title="The lock is an optimisation, not a guarantee">
+
+The Redis `SET` page notes that this single-instance lock pattern is discouraged when you need a correct distributed lock. Here you do not: if two loaders slip through, the database runs two queries instead of one. Never use this lock to protect a decision such as "a seat is still free"; that belongs in the database.
+
+</Callout>
+
+## How it fails in production
+
+**Stale values that never leave.** A key set without a TTL, plus one missed invalidation, serves the wrong value until someone notices. Users report an old price while the database row is correct. `TTL price:sku-42` returns `-1`, which means the key has no expiry.
+
+**Stampedes on expiry.** Database CPU and p99 latency spike on a regular rhythm that matches your TTL, and `pg_stat_statements` shows the same lookup query called hundreds of times in a second. The application hit rate dips for a few seconds each time. Jitter, a per-key lock and early refresh flatten it.
+
+**Redis outage that takes the database with it.** Redis stops responding, every request waits for the full client timeout, then queries Postgres. Latency jumps to the timeout value, request threads pile up, and the connection pool empties under a read load it never sized for. The logs fill with Redis connection errors first, then pool timeouts.
+
+## What interviewers probe
+
+- Why delete the key on write instead of writing the new value, and what race remains after you do?
+- A hot key expires and 1,000 requests across ten instances miss it at once. How many database queries do you allow, and how?
+- Redis is unreachable for five minutes. Walk through what your service and your database do.
+- How do you know the cache is working, and what would a falling hit rate tell you?
+
+## Sources
+
+- Redis documentation, [SET](https://redis.io/docs/latest/commands/set/): the `NX` and `PX` options, the locking pattern with a random token released by a compare-and-delete script, and why that pattern is discouraged for strong distributed locks.
+- Redis documentation, [INFO](https://redis.io/docs/latest/commands/info/): `keyspace_hits` and `keyspace_misses` as counts of successful and failed key lookups.
+
+<Java>
+
+- Spring Framework reference, [Transaction-bound Events](https://docs.spring.io/spring-framework/reference/data-access/transaction/event.html): `@TransactionalEventListener` and its default `AFTER_COMMIT` phase.
+
+</Java>
+
+<Python>
+
+- Django documentation, [Performing actions after commit](https://docs.djangoproject.com/en/6.1/topics/db/transactions/#performing-actions-after-commit): `on_commit()` runs after a successful commit, is discarded on rollback, and runs at once outside a transaction.
+
+</Python>

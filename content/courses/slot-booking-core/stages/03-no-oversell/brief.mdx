@@ -1,0 +1,32 @@
+## Scenario
+
+A partner ran a promotion for a 5-seat sunset sail. Within a minute, Slot confirmed 9 bookings, and support spent the evening calling four customers to cancel. The bookings looked fine one at a time; they only went wrong together. Fix the service so that no amount of simultaneous demand can confirm more bookings than seats, without turning customers away while seats are still free.
+
+## Contract
+
+Everything from the previous stages still holds. This stage adds a guarantee, not an endpoint:
+
+- For any slot, the number of `201` responses from `POST /slots/{id}/bookings` never exceeds `capacity`, however many requests arrive at once.
+- A booking request gets `409` **only** if the slot is full. While a seat is free, a valid request must get `201`, even if it has to wait for other requests.
+- Under concurrent load every booking response is `201` or `409`. A `5xx` is a failure.
+- `remaining` and `GET /slots/{id}/bookings` agree with the `201` responses.
+
+## Not specified
+
+- How you make it safe. Several materially different designs pass.
+- Connection pool size, thread counts, and timeouts, within reason: each request must finish in a few seconds under this load.
+
+## Done when
+
+The test runs **5 times**, and every run must pass:
+
+- 50 customers book a 5-seat slot at the same moment: exactly 5 get `201` and 45 get `409`; `remaining` is 0; the bookings list has 5 entries.
+- 30 customers book a 1-seat slot at the same moment: exactly 1 gets `201`.
+
+Earlier stages run again as regression.
+
+## Think about
+
+- Which exact moment in your booking code is unsafe, and what would have to be true about the data at that moment for it to be safe?
+- If two requests conflict, who should wait, who should fail, and how does a request that failed only because of a conflict still end up with the right answer?
+- Your solution will be correct in Postgres; what does it cost when 1,000 customers want the same slot?

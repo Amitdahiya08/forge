@@ -1,0 +1,23 @@
+## Why this chapter
+
+A payment provider does not always answer. Sometimes it takes the money and the connection drops before it says so. Sometimes it tells you twice, or tells you through a webhook before the normal reply. Get this wrong and a customer is charged twice, or charged with no booking.
+
+## What you will build
+
+Your service starts a payment for a hold, calls the mock payment provider at `PAYMENT_PROVIDER_URL`, and takes its webhooks. A successful charge confirms the hold with exactly one booking; a failed one gives the hold back. The brief lists the endpoints, states and everything the provider may do. This is the largest stage.
+
+## Steps
+
+1. Read the lesson's "The idea" section and its state diagram.
+2. On paper, list every way a payment can end, including "I asked the provider and never heard back". For each, write the state of the payment and of the hold.
+3. Write `GET /holds/{id}` with its `status`, then `POST /holds/{id}/payments` and `GET /payments/{id}`. Run the tests; the normal payment case comes first.
+4. Write `POST /webhooks/payments`. It must answer `2xx`, even for duplicates and unknown references.
+5. Check which changes can happen twice: once from the provider's reply and once from the webhook. Each must have an effect only once.
+6. Handle the bad cases one failure at a time: `503`, a slow reply, a dropped connection. Every payment must leave `PENDING` within 10 seconds.
+
+## Words you will meet
+
+**state machine**: a fixed list of states and the moves allowed between them.
+**webhook**: a request another service sends to your service to tell it something happened.
+**terminal state**: a state a record never leaves, such as `SUCCEEDED`.
+**at-least-once**: a message may arrive more than once, but will not be lost.

@@ -1,0 +1,4 @@
+description: The full check uses > instead of >=, so one booking more than capacity is accepted.
+stage: naive-booking
+expect: fail
+message_includes: "Booking a slot with no seats left should return 409 Conflict. Expected 409 Conflict; got 201 Created."

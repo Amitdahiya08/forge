@@ -1,0 +1,23 @@
+## Why this chapter
+
+Phones lose signal. An app sends a booking, the booking is saved, but the reply never arrives, so the app sends it again. Without protection, one tap becomes two or three bookings. This chapter makes a repeated request safe.
+
+## What you will build
+
+The booking endpoint accepts an optional `Idempotency-Key` header. A repeat with the same key gets the same reply as the first time and makes no new booking. The same key with a different slot or user gets `422`. The brief's table lists every case, including several copies arriving at once.
+
+## Steps
+
+1. Read the lesson's "The idea" section: what the server stores per key, and the "two copies in flight at once" case.
+2. Run the tests. The first failure will likely be a repeat that makes a second booking.
+3. Decide where keys and their replies are stored. Keys must be remembered for at least 24 hours, so a variable in memory will not do.
+4. Handle the simple repeat first: same key, same request, same reply and the same booking `id`. Run the tests.
+5. Handle the `422` case: the same key for a different slot or `userId`.
+6. Then the hard case. Look at what your service knows when a second request with the same key arrives, and when it learns it. If "have I seen this key?" is a read followed later by a write, two requests arriving together both see "no".
+
+## Words you will meet
+
+**idempotent**: doing it twice has the same effect as doing it once.
+**header**: a named value sent with an HTTP request, alongside the body.
+**fingerprint**: a short summary of a request, used to tell whether two requests are the same.
+**in flight**: a request that has started but not finished.

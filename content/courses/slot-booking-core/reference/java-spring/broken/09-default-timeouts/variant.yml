@@ -1,0 +1,4 @@
+description: Keeps HikariCP's 30 s connection timeout and the driver's infinite socket timeout, so requests hang with the database.
+stage: pool-and-timeouts
+expect: fail
+message_includes: "should answer 503 within 3 s"

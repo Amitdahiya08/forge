@@ -1,0 +1,4 @@
+description: No input validation in the API; the database CHECK constraint rejects capacity 0, so the client gets a 500.
+stage: slots-crud
+expect: fail
+message_includes: "POST /slots with capacity 0 should be rejected with 400 Bad Request, and no slot created. Expected 400 Bad Request; got 500 Internal Server Error."

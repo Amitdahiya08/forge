@@ -1,0 +1,27 @@
+questions:
+  - question: >-
+      A process can be killed between calling an external provider and recording the result. Explain
+      why retries and idempotency keys alone do not resolve this, and describe the reconciliation
+      loop you would run instead.
+    rubric:
+      - No transaction spans your database and the provider, so a crash leaves an in-between state, and if the client never retries no request will ever finish it
+      - The loop lists both sides for a window and matches them by a reference you generated and sent with the request
+      - It classifies each item as matched, unfinished, missing here, missing there or mismatched
+      - Each repair is idempotent and conditional (for example update only where status is still pending), so reruns and overlapping runs change nothing
+      - Items younger than a grace window are skipped, because the other side may not have reported them yet
+    misconception: >-
+      "Idempotency keys make reconciliation unnecessary": they stop a retry from acting twice, but
+      only if a retry happens; they do nothing for a request that died and is never retried.
+  - question: >-
+      The provider has a charge your database knows nothing about. When do you create the missing
+      local record and when do you refund, and how do you stop the repair and a live request from
+      both acting on the same item?
+    rubric:
+      - Create the record only when you can show the decision was made, for example from an intent row written before the external call
+      - Otherwise reverse the money with a refund, since inventing a record commits you to a decision nobody made
+      - The refund carries an idempotency key derived from the reference and is recorded under a unique constraint, so two runs cannot refund twice
+      - Repairs and live requests use conditional updates or SELECT ... FOR UPDATE on the same row, so exactly one of them acts
+      - Every repair is counted and alerted on, since each one means money moved in a way the system did not complete
+    misconception: >-
+      "The reconciler runs when traffic is quiet, so it cannot race live requests": a slow or retried
+      live request can always land at the same moment, so every repair must be conditional.

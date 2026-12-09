@@ -1,0 +1,51 @@
+## Scenario
+
+Slots are published; now customers want to book them. Product wants the simplest thing that works: a customer picks a slot, Slot confirms a seat if one is left and says no if the slot is full. The website shows "3 seats left" from the same service. Build it the straightforward way. At the end of this stage's test, Forge shows you what happens when many customers book at the same moment; that part is not graded yet.
+
+## Contract
+
+Everything from the previous stage still holds, plus:
+
+**`POST /slots/{id}/bookings`** books one seat.
+
+```json
+{ "userId": "8e0c7d2a-0f0b-4a59-9d3e-2c7f4f1d6b11" }
+```
+
+| Case | Response |
+|---|---|
+| A seat is free | `201`, body is the booking (below) |
+| The slot has no seats left | `409` |
+| No slot with that id | `404` |
+| `userId` missing or blank | `400` |
+
+A booking in a response has these fields:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | string or number | Your choice of identifier |
+| `slotId` | same as the slot's `id` | The slot booked |
+| `userId` | string | As sent |
+
+**`GET /slots/{id}`** now also returns **`remaining`**: a number, the seats still free (`capacity` minus confirmed bookings).
+
+**`GET /slots/{id}/bookings`** returns `200` with a JSON array of the slot's bookings, each with at least `id` and `userId`.
+
+## Not specified
+
+- Whether you store a counter, count rows, or both.
+- Whether one user may book the same slot more than once. The tests never do it.
+- The table layout for bookings.
+
+## Done when
+
+- On a slot with capacity 3, three bookings in a row each return `201`, echo the `userId` and `slotId`, and `remaining` goes 3 → 2 → 1 → 0.
+- The fourth booking returns `409`, and `remaining` stays 0.
+- The slot's bookings list shows exactly the three users who booked.
+- Booking an unknown slot returns `404`; a booking without `userId` returns `400` and takes no seat.
+- (Shown, not graded.) Twenty-five customers try to book a 5-seat slot at the same moment, and the result reports how many your service confirmed.
+
+## Think about
+
+- Your code reads how many seats are left, then writes a booking. What else can happen between those two steps when two customers book at once?
+- When the concurrency note appears in your result, compare it with what you expected. What is your service assuming that is not true?

@@ -1,0 +1,23 @@
+## Why this chapter
+
+Booking looks simple: check if a seat is free, then save the booking. That works when customers arrive one at a time. When two people press Book on the last seat at the same moment, both can see "1 seat left" and both get a booking. This chapter shows you why.
+
+## What you will build
+
+Your service books one seat on a slot, refuses with `409` when the slot is full, and reports `remaining`, the seats still free. Build it the straightforward way: the tests grade one booking at a time. At the end, Forge also books many seats at once and shows the result, without grading it.
+
+## Steps
+
+1. Read the lesson's "The idea" section, especially the pattern "read a value, decide in application code, write a result".
+2. Run the tests. The first failure will be on `POST /slots/{id}/bookings`, which does not exist yet.
+3. Add a bookings table. Decide whether you count booking rows or keep a counter; the brief leaves it to you.
+4. Write the booking endpoint. Handle the cases in the contract table: `201`, `409`, `404` and `400`. Make sure a rejected request does not save anything.
+5. Add `remaining` to `GET /slots/{id}`, then write `GET /slots/{id}/bookings`.
+6. When the stage passes, read the concurrency note at the end of the result. Compare it with what you expected. The next chapter fixes it.
+
+## Words you will meet
+
+**transaction**: a group of database statements that either all take effect or none do.
+**commit**: the moment a transaction's changes become permanent and visible to others.
+**isolation level**: how much one transaction can see of other transactions running at the same time.
+**race condition**: a bug where the result depends on which of two requests happens to run first.

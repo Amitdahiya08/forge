@@ -1,0 +1,21 @@
+direction: >-
+  List every way a payment can end, including "I asked the provider and never heard back", and write
+  down which state the payment and the hold are in for each. Then check which of your transitions can
+  happen twice: once from the HTTP response and once from the webhook.
+approach: >-
+  Model payments as a state machine (PENDING to SUCCEEDED or FAILED) and only move between states with
+  conditional updates ("set SUCCEEDED where status = PENDING"), so whichever of the response and the
+  webhook arrives second changes nothing. Send the provider an Idempotency-Key derived from the payment
+  (for example its id), so retries return the original charge. When the outcome is unknown, retry with
+  the same key or look the charge up by reference until you know.
+pseudocode: |-
+  POST payment: lock the hold; if not HELD reject (409/410); insert payment PENDING; hold -> PAYING; commit
+  charge: call provider with reference = payment id, Idempotency-Key = payment id
+    on 201 succeeded -> complete(payment, succeeded); declined -> complete(payment, failed)
+    on 503 -> nothing charged: complete(payment, failed) or retry with the same key
+    on timeout / dropped connection -> outcome unknown: retry with the same key, or GET /charges?reference=
+  webhook: complete(payment for reference, status); answer 200 whatever happens
+  complete(payment, outcome), in one transaction:
+    update payment set status = outcome where id = ? and status = PENDING  -- 0 rows: already done, stop
+    succeeded: insert the booking, hold -> CONFIRMED
+    failed: hold -> HELD, or EXPIRED if past expiresAt

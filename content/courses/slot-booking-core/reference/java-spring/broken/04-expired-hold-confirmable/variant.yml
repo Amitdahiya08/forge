@@ -1,0 +1,4 @@
+description: confirm() never checks expiresAt, so an expired hold can still be turned into a booking.
+stage: holds-with-expiry
+expect: fail
+message_includes: "Confirming a hold after its \"expiresAt\" should return 410 Gone. Expected 410 Gone; got 201 Created."

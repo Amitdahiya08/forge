@@ -1,0 +1,181 @@
+---
+title: Reconciliation jobs
+summary: "Crashes leave records that no request will ever finish. A reconciliation pass compares your data with the system of record and repairs the difference, safely and repeatably."
+minutes: 14
+---
+
+## Why it matters
+
+Consider a marketplace that pays its sellers. The payout service writes a `pending` row, asks the bank to send the money, and marks the row `sent` when the bank says yes. One day the process is killed by a deploy between the bank's yes and the update. The money has left, the row still says `pending`, and the request that would have finished it no longer exists. Next week someone sees a "stuck" payout and sends it again, and the seller is paid twice. Retries and idempotency keys cannot fix this. You need a job that compares your records with the bank's and repairs the difference.
+
+## The idea
+
+Any operation that changes two systems, your database and someone else's, can stop halfway. Transactions cannot help, because no transaction spans your Postgres and the bank. After a crash you can be in one of four states for each operation:
+
+- **Matched**: both sides agree. Nothing to do.
+- **Unfinished**: the other side did it, you still say `pending`.
+- **Missing there**: you have a record, the other side has nothing.
+- **Missing here**: the other side has a record you know nothing about.
+
+Plus **mismatched**: both sides have it, but they disagree, for example on the amount.
+
+The other side is the **system of record**: for money that has moved, the bank's statement is the truth and your table is a claim about it. A **reconciliation job** walks both lists and makes your claims match the truth:
+
+1. **List** both sides for a time window.
+2. **Match** them by a **shared reference**: a value you generated and sent with the request, such as your payout id. Without one, you are matching on amount and time, which is guesswork.
+3. **Classify** each item into the states above.
+4. **Repair** each class with a rule that is safe to run twice.
+
+The rules depend on what you can prove. "Unfinished" is easy: the bank paid, so mark the payout `sent`. "Missing there" is only evidence if the bank's list is complete for that time. A payout created a minute ago may simply not be on the statement yet, so you leave anything younger than a **grace window** alone. "Missing here" means money moved for a decision you have no record of. The safe repair usually reverses the money, with a refund or a recall, instead of inventing a record for a decision nobody made. Create the record only when you can show the decision was made, for example from an intent row written before the external call. Mismatches go to a person.
+
+```mermaid
+sequenceDiagram
+    participant S as Payout service
+    participant DB as Postgres
+    participant B as Bank
+    participant R as Reconciler
+    S->>DB: insert po_2 pending
+    S->>B: send 70.00, reference po_2
+    B-->>S: accepted
+    Note over S: process killed before the update
+    R->>B: list statement lines
+    B-->>R: bk_902, reference po_2, 70.00
+    R->>DB: update po_2 to sent where status = pending
+```
+
+Run the job on a schedule, every few minutes, so stuck items do not wait for a human. Also make it runnable on demand, for after an incident or a deploy. Because every repair is conditional, overlapping runs are harmless.
+
+## Worked example
+
+Postgres 18.7, two tables. `payouts` is ours. `bank_lines` is the bank's statement, imported as it is. `bank_lines.reference` holds whatever we sent, which is our payout id:
+
+```sql
+create table payouts (
+  id text primary key,
+  seller_id int not null,
+  amount_cents int not null,
+  status text not null check (status in ('pending','sent','failed')),
+  created_at timestamptz not null default now()
+);
+create table bank_lines (
+  bank_txn_id text primary key,
+  reference text,
+  amount_cents int not null,
+  booked_at timestamptz not null default now()
+);
+```
+
+A third table, `recon_log (ref, action, at)`, records each repair. The setup inserts the states a crash leaves behind. Then one `FULL JOIN` lists and classifies both sides, ignoring payouts younger than 15 minutes:
+
+```sql
+select coalesce(p.id, b.reference) as ref, p.status,
+       p.amount_cents as ours, b.amount_cents as bank,
+       case when p.id is null                    then 'missing_here'
+            when b.bank_txn_id is null           then 'missing_there'
+            when p.amount_cents <> b.amount_cents then 'mismatched'
+            when p.status = 'pending'            then 'unfinished'
+            else 'ok' end as class
+from payouts p
+full join bank_lines b on b.reference = p.id
+where p.id is null or p.created_at < now() - interval '15 minutes'
+order by ref;
+```
+
+```text
+ ref  | status  | ours | bank |     class
+------+---------+------+------+---------------
+ po_1 | sent    | 5000 | 5000 | ok
+ po_2 | pending | 7000 | 7000 | unfinished
+ po_3 | pending | 3000 |      | missing_there
+ po_5 | sent    | 4000 | 4500 | mismatched
+ po_9 |         |      | 2500 | missing_here
+(5 rows)
+```
+
+Each class is also a plain **anti-join**: rows on one side with no partner on the other. A `LEFT JOIN` keeps every left row and fills the right side with nulls when nothing matches, so `where p.id is null` keeps only the orphans:
+
+```text
+select b.bank_txn_id, b.reference, b.amount_cents
+from bank_lines b
+left join payouts p on p.id = b.reference
+where p.id is null;
+ bank_txn_id | reference | amount_cents
+-------------+-----------+--------------
+ bk_903      | po_9      |         2500
+(1 row)
+```
+
+The repairs are conditional updates. Each one restates the condition it acts on, so it changes nothing if the row has moved on. Each logs what it fixed in the same statement:
+
+```sql
+with finished as (
+  update payouts p set status = 'sent'
+  from bank_lines b
+  where b.reference = p.id and b.amount_cents = p.amount_cents
+    and p.status = 'pending'
+  returning p.id
+)
+insert into recon_log (ref, action) select id, 'marked_sent' from finished;
+with abandoned as (
+  update payouts p set status = 'failed'
+  where p.status = 'pending'
+    and p.created_at < now() - interval '15 minutes'
+    and not exists (select 1 from bank_lines b where b.reference = p.id)
+  returning p.id
+)
+insert into recon_log (ref, action) select id, 'marked_failed' from abandoned;
+```
+
+Running the file twice:
+
+```text
+--- run 1
+INSERT 0 1
+INSERT 0 1
+--- run 2
+INSERT 0 0
+INSERT 0 0
+```
+
+The first run fixed `po_2` and `po_3` and logged both. The second found nothing to do. `po_4`, created a minute earlier, stayed `pending`. `po_5` and `po_9` are left for a person.
+
+**Racing live traffic.** Now take `po_6`, a payout created 20 minutes ago whose original request is slow rather than dead, and finishes just as the reconciler decides to abandon it. Session A, the live path, updates `where id = 'po_6' and status = 'pending'` (`UPDATE 1`) and holds its transaction for 2 seconds. The reconciler runs the abandon statement half a second later:
+
+```text
+update payouts p set status = 'failed'
+where p.status = 'pending'
+  and p.created_at < now() - interval '15 minutes'
+  and not exists (select 1 from bank_lines b where b.reference = p.id)
+returning p.id;
+ id
+----
+(0 rows)
+
+UPDATE 0
+Time: 1494.472 ms (00:01.494)
+```
+
+The reconciler waited on A's row lock. When A committed, Postgres re-checked the `WHERE` clause against the new row, found `status = 'sent'`, and skipped it. Exactly one of the two acted. A reconciler that read the row, decided in code, and then wrote `set status = 'failed' where id = ...` would have overwritten A's result. Use the same tools as any other race: conditional updates, or `SELECT ... FOR UPDATE` around the decision.
+
+## How it fails in production
+
+**The grace window is shorter than the other side's delay.** The bank posts statement lines up to an hour late, the job abandons payouts after 15 minutes, and someone re-sends them. You see `marked_failed` repairs followed by bank lines for those same references, then mismatches and double payments. Prefer asking the system of record about one reference ("do you have po_3?") over inferring from absence in a list.
+
+**`NOT IN` finds nothing.** One bank line arrives with a null reference, and `id not in (select reference from bank_lines)` stops returning rows. PostgreSQL defines `NOT IN` as null, not true, when the list contains a null. With a null-reference line `bk_905` inserted, the `NOT IN` query returned `(0 rows)`, while `NOT EXISTS` still returned `po_4` and `po_7`. The symptom is a reconciler that reports zero problems for weeks. Use `NOT EXISTS` or a `LEFT JOIN ... IS NULL`.
+
+**Repairs that are not idempotent.** The repair for "missing here" issues a recall, two runs overlap, and the bank gets two recalls. You see duplicate reversals in the bank's records. Make every external repair carry an idempotency key derived from the reference, and record it under a unique constraint before calling out.
+
+Whatever the job repairs, count it and alert on it. A steady trickle of `marked_sent` means requests are dying between two steps. Any `missing_here` or `mismatched` means money moved in a way your system did not decide.
+
+## What interviewers probe
+
+- Why can't retries or idempotency keys alone resolve a payment that crashed halfway?
+- When the external system has a record you don't, when do you create the missing record and when do you reverse the money?
+- How do you stop the reconciler and a slow live request from both acting on the same item?
+- How do you decide the grace window, and what breaks if it is wrong?
+
+## Sources
+
+- PostgreSQL 18 documentation, [9.24 Subquery Expressions](https://www.postgresql.org/docs/18/functions-subquery.html): `EXISTS` semantics, and why `NOT IN` yields null when the subquery returns a null.
+- PostgreSQL 18 documentation, [7.2 Table Expressions](https://www.postgresql.org/docs/18/queries-table-expressions.html): a `LEFT OUTER JOIN` adds null-filled rows for left rows with no match.
+- PostgreSQL 18 documentation, [13.2 Transaction Isolation](https://www.postgresql.org/docs/18/transaction-iso.html): under Read Committed, a waiting `UPDATE` re-evaluates its `WHERE` clause against the committed row.

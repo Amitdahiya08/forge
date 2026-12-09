@@ -1,0 +1,5 @@
+description: Counts taken seats and inserts in one READ COMMITTED transaction without any lock; concurrent requests all see a free seat.
+stage: no-oversell
+expect: fail
+runs: 3
+message_includes: "it oversold by"

@@ -1,0 +1,24 @@
+slug: flash-sale
+name: Flash sale
+description: >-
+  A popular slot goes on sale: 150 customers at once try to hold and pay for 100 seats for 30 seconds.
+  Ten seconds in, the database slows down by 300 ms for 5 seconds; at 20 seconds your service is killed
+  and restarted. Your service must never oversell, never charge twice, and keep the error rate and p99
+  latency within the SLO.
+slo: { p99_ms: 2500, error_rate_max: 0.08 }
+setup: { slots: 1, capacity: 100 }
+load: { script: load.js, vus: 150, duration: 30s }
+faults:
+  - { type: latency, at: 10s, target: postgres, ms: 300, for: 5s }
+  - { type: kill_service, at: 20s, restart_after: 1s }
+invariants:
+  file: invariants.ts
+  list:
+    - name: no-oversell
+      description: No slot ever has more bookings than seats. Harm prevented, customers turned away at the door after paying.
+    - name: charged-at-most-once
+      description: No payment was ever charged more than once, even if the extra charge was refunded later (the customer still saw two charges). Harm prevented, double charges.
+    - name: every-charge-has-one-booking
+      description: Every succeeded charge belongs to a SUCCEEDED payment with exactly one booking. Harm prevented, customers who paid but have no seat.
+    - name: no-stuck-payments
+      description: After the load and one reconcile pass, no payment is still PENDING. Harm prevented, seats blocked by holds that never finish.

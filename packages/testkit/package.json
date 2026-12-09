@@ -1,0 +1,12 @@
+{
+  "name": "@forge/testkit",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": { ".": "./src/index.ts" },
+  "dependencies": {
+    "@forge/shared": "*",
+    "ioredis": "^5.11.1",
+    "postgres": "^3.4.9"
+  }
+}

@@ -1,0 +1,146 @@
+---
+title: What a transaction does not promise
+summary: Atomicity, isolation levels, and why two correct transactions can still produce a wrong answer together.
+minutes: 13
+---
+
+## Why it matters
+
+Most engineers learn "wrap it in a transaction" as the cure for concurrency, and it holds right up to the first real traffic spike. Then two requests that each did the right thing produce an account that paid out twice, or a counter that lost an increment. The logs show nothing wrong, because each request on its own was correct. To see why, you need to know exactly what a transaction guarantees and what it leaves to you.
+
+## The idea
+
+A transaction gives you three things you already rely on:
+
+- **Atomicity**: all of its writes happen, or none do.
+- **Durability**: after `COMMIT` returns, the writes survive a crash.
+- **Isolation, to a degree you choose**: what you can see of other transactions running at the same time.
+
+That third point decides what can go wrong. Postgres offers three levels in practice:
+
+| Level | Each statement sees | Notable behaviour |
+|---|---|---|
+| Read Committed (default) | Data committed before **that statement** began | Two statements in one transaction can see different data |
+| Repeatable Read | Data committed before **the transaction's first statement** | Updating a row someone else changed since then fails |
+| Serializable | As Repeatable Read | Also fails transactions whose combined effect no serial order could produce |
+
+<Java>
+
+Spring's `@Transactional` uses the database default unless you set `isolation`. On Postgres that is Read Committed.
+
+</Java>
+
+<Python>
+
+Django runs in autocommit mode: each query commits on its own unless you are inside `transaction.atomic()`. Like Postgres, Django defaults to Read Committed; a different level is set for the whole connection with `OPTIONS["isolation_level"]` in `DATABASES`, not per block.
+
+</Python>
+
+Read Committed never shows you uncommitted data. But it gives no protection to a pattern that appears in nearly every service: **read a value, decide in application code, write a result based on the decision.**
+
+Here is the problem. Your decision was made on a snapshot. Between your read and your write, another transaction can read the same snapshot, make the same decision and write too. Each transaction is atomic and isolated in the sense Read Committed promises, and the combination is still wrong. This is a **race condition**, and the specific case where one write silently overwrites another is a **lost update**.
+
+To spot the pattern in a code review, follow each value from the moment it is read until it is written. If a value leaves the database (into a variable, an `if`, a computed new value) and something based on it goes back in, there is a window. The window is as long as everything in between: other queries, a call to another service, a garbage-collection pause. A window of a few milliseconds looks harmless in testing. At 200 requests a second for the same row, it is hit many times an hour.
+
+What Read Committed *does* do for a write: if your `UPDATE` targets a row that another transaction has updated and not yet committed, your statement waits. When the other commits, Postgres re-reads the row and applies your update to the new version. That helps with `balance = balance - 80`, which is computed inside the statement. It does nothing for `balance = 20`, where 20 was computed by your application code from an old read.
+
+## Worked example
+
+A bank account with 100 in it, and two withdrawals of 80 arriving together. The application reads the balance, checks it covers the amount, computes the new balance in application code, and writes it. Here are two real `psql` sessions against Postgres 18.7. Session B started about 0.3 seconds after A, while A was paused, as a slow request would be:
+
+```mermaid
+sequenceDiagram
+    participant A as Withdrawal A
+    participant DB as Postgres
+    participant B as Withdrawal B
+    A->>DB: begin, select balance
+    DB-->>A: 100
+    B->>DB: begin, select balance
+    DB-->>B: 100
+    B->>DB: update balance = 20, insert withdrawal, commit
+    A->>DB: update balance = 20, insert withdrawal, commit
+    Note over DB: balance 20, but 160 withdrawn
+```
+
+Session A:
+
+```text
+begin;
+select balance from accounts where id = 1;
+ balance
+---------
+     100
+select pg_sleep(1);
+update accounts set balance = 20 where id = 1;
+UPDATE 1
+insert into withdrawals (account_id, amount) values (1, 80);
+INSERT 0 1
+commit;
+COMMIT
+```
+
+Session B ran the same statements with no pause, and every one succeeded. Afterwards:
+
+```text
+select balance from accounts where id = 1;
+ balance
+---------
+      20
+select count(*), sum(amount) from withdrawals;
+ count | sum
+-------+-----
+     2 | 160
+```
+
+Two withdrawals of 80 were paid from 100, and the balance says only one happened. Neither session saw an error.
+
+Now the same two scripts at `begin isolation level repeatable read`. Session B commits first, exactly as before. Session A's update fails, because the row changed after A's snapshot was taken:
+
+```text
+update accounts set balance = 20 where id = 1;
+ERROR:  could not serialize access due to concurrent update
+insert into withdrawals (account_id, amount) values (1, 80);
+commit;
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ROLLBACK
+```
+
+The final state is a balance of 20 and one withdrawal of 80. That is correct, but session A got an error rather than a decision. Postgres's documentation says what the application owes in return: when it receives this error, it should abort the transaction and retry the whole thing. On retry, A reads a balance of 20 and declines the withdrawal.
+
+So the isolation level changed *who finds out*. It did not change the fact that your application has to handle the conflict.
+
+## How it fails in production
+
+**Lost updates that only happen under load.** Counters, balances and stock levels drift from the records they summarise. The symptom is a reconciliation mismatch or a customer complaint, never an exception. It is worst during spikes, because that is when requests overlap. Tests pass, because tests send one request at a time.
+
+<Java>
+
+**"We added @Transactional and it still happens."** The team wraps the code in a transaction, the bug rate falls a little (shorter windows) and the bug stays. The symptom is the same drift, now with a code review that says it was fixed. Look for any value read into Java and written back.
+
+</Java>
+
+<Python>
+
+**"We added transaction.atomic() and it still happens."** The team wraps the code in a transaction, the bug rate falls a little (shorter windows) and the bug stays. The symptom is the same drift, now with a code review that says it was fixed. Look for any value read into Python and written back, such as `account.balance -= 80; account.save()`.
+
+</Python>
+
+**Serialization errors surfacing as 500s.** Someone raises the isolation level to Repeatable Read or Serializable and adds no retry. The data is now correct, and the error rate spikes under contention with `could not serialize access` (SQLSTATE `40001`) in the logs. To users this looks like an outage on the busiest page.
+
+## What interviewers probe
+
+- What does Read Committed guarantee, precisely, and what anomaly does it still allow?
+- Two transactions both run `update accounts set balance = balance - 80 where id = 1`. Is that safe under Read Committed? What about `set balance = 20`?
+- What should an application do when it gets SQLSTATE `40001`, and what must be true of the code for that to be safe?
+- Why does a race condition usually pass every test you write?
+
+## Sources
+
+- PostgreSQL 18 documentation, [13.2 Transaction Isolation](https://www.postgresql.org/docs/18/transaction-iso.html): Read Committed's per-statement snapshot, how a waiting `UPDATE` re-reads a row, and the Repeatable Read error and retry advice.
+- PostgreSQL 18 documentation, [13.4 Serialization Failure Handling](https://www.postgresql.org/docs/18/mvcc-serialization-failure-handling.html): SQLSTATE `40001` and which failures to retry.
+
+<Python>
+
+- Django documentation, [Database transactions](https://docs.djangoproject.com/en/6.1/topics/db/transactions/) and [PostgreSQL isolation level](https://docs.djangoproject.com/en/6.1/ref/databases/#isolation-level): autocommit, `atomic()`, and setting the isolation level.
+
+</Python>

@@ -1,0 +1,43 @@
+questions:
+  - track: java-spring
+    question: >-
+      The database host's network is cut without resetting any connections. Walk through what
+      happens to a request that is mid-query and to new requests, and say which of statement_timeout,
+      setQueryTimeout, socketTimeout and Hikari's connectionTimeout end each wait.
+    rubric:
+      - The in-flight query never reaches the server, so statement_timeout and lock_timeout never start counting
+      - setQueryTimeout sends a cancel over a second connection, which crosses the same dead network and gets stuck too
+      - socketTimeout in the JDBC driver ends the in-flight wait and closes the broken connection
+      - New requests wait for a pooled connection and are bounded by connectionTimeout (with validationTimeout below it), so they fail fast instead of piling up
+      - When the network returns, the pool opens fresh connections and the service recovers without a restart
+    misconception: >-
+      "statement_timeout caps every database wait": it only counts once the server has received the
+      statement, so it cannot help when packets are lost.
+  - question: >-
+      A service's connection pool holds 10 connections. How would you decide whether 10 is right, and
+      what happens when the database gets slower?
+    rubric:
+      - Little's law, connections in use ≈ requests per second × time each request holds a connection
+      - Ten is enough when that product stays well below 10 at peak, for example 400 req/s × 15 ms ≈ 6
+      - When latency rises, the connections needed rise in proportion, so the pool fills and requests queue for up to the pool's wait timeout
+      - A bigger pool is not automatically better, since the database can only run so many queries in parallel and more connections can slow it down
+      - Watch active, idle and waiting counts (or the timeout message) to see when the pool is the bottleneck
+    misconception: >-
+      "Pool exhaustion means the pool is too small": usually connections are held too long (slow
+      queries, lock waits, remote calls inside a transaction), and a larger pool only moves the queue
+      to the database.
+  - track: python-django
+    question: >-
+      The database host's network is cut without resetting any connections. Walk through what
+      happens to a Django request that is mid-query and to new requests, and say which of
+      statement_timeout, cancel_safe(), connect_timeout and the psycopg pool's timeout end each wait,
+      and what you add for the rest.
+    rubric:
+      - The in-flight query never reaches the server, so statement_timeout and lock_timeout never start counting
+      - cancel_safe() sends the cancel over a second connection, which crosses the same dead network and times out too
+      - libpq has no read timeout (tcp_user_timeout is Linux-only), so the in-flight wait needs a deadline you build, such as a watchdog that shuts down the socket, giving an OperationalError mapped to 503
+      - New requests are bounded by the pool's timeout (PoolTimeout) and connect_timeout, as long as any connection check on borrow has its own deadline
+      - When the network returns, the pool discards broken connections and opens fresh ones, so the service recovers without a restart
+    misconception: >-
+      "statement_timeout caps every database wait": it only counts once the server has received the
+      statement, so it cannot help when packets are lost.

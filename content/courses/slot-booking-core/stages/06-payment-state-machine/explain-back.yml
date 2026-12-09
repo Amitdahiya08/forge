@@ -1,0 +1,23 @@
+questions:
+  - question: >-
+      The call to the payment provider times out. What state do you record, and how does the payment
+      reach a final state without ever charging the customer twice?
+    rubric:
+      - Record an explicit UNKNOWN (or equivalent) state, not FAILED or SUCCEEDED, because a timeout does not say whether the charge happened
+      - The provider idempotency key was generated once and stored on the payment row before the first call, and every retry reuses it
+      - Unknowns are resolved by querying the provider (by your own reference or by retrying with the same key) or by a webhook, never by charging with a new key
+      - A reconciler picks up unknowns that stay unresolved, and their count is monitored
+    misconception: >-
+      "A timeout means the charge failed, so retry it": the charge may have succeeded and only the
+      response was lost.
+  - question: >-
+      A webhook for a charge arrives twice, and one copy arrives before the HTTP response. Walk through
+      how your service handles it and why the final state is correct.
+    rubric:
+      - Webhooks are at-least-once and unordered, so duplicates and early arrivals are expected, not exceptional
+      - Each event id is recorded with a unique constraint and a repeat is acknowledged without being applied again
+      - Every writer uses a conditional transition such as update ... where status in ('PENDING','UNKNOWN'), and treats a row count of 0 as already decided
+      - Terminal states never move backwards, so a late response, timeout or stale reconciler cannot overwrite SUCCEEDED
+    misconception: >-
+      "Deduplicating event ids is enough": other writers, such as the HTTP response handler and the
+      timeout handler, still race on the same row.

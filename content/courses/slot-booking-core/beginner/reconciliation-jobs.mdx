@@ -1,0 +1,23 @@
+## Why this chapter
+
+If your service is restarted in the middle of a payment, the request that would have finished it is gone. A customer can be charged with no booking, or a hold can be stuck in `PAYING` forever, blocking a seat. No request will come back to fix it, so the service needs a job that finds and repairs these records.
+
+## What you will build
+
+`POST /admin/reconcile` runs one pass that compares your payments with the provider's charges and repairs the difference. Your service also runs a pass by itself at least every 30 seconds. Running a pass twice must change nothing the second time. The brief lists exactly what a pass must fix and the provider's two new endpoints.
+
+## Steps
+
+1. Read the lesson's "The idea" section: the four states after a crash and the steps of a reconciliation job.
+2. List the records that exist if your service crashes at each point of your payment flow: before the charge, after the charge but before saving the outcome, and after saving.
+3. For each, decide which side knows the truth, yours or the provider's, and what one action repairs it.
+4. Write `POST /admin/reconcile` for the case your list makes simplest, and run the tests. The tests kill and restart your service, so these runs take longer.
+5. Add the remaining repairs one failure at a time. Reuse the code your webhook already uses to finish a payment.
+6. Add the automatic schedule last.
+
+## Words you will meet
+
+**reconciliation**: comparing two records of the same events and fixing where they differ.
+**system of record**: the side whose data counts as the truth.
+**refund**: giving back money from a charge.
+**idempotent**: safe to run more than once with the same result.

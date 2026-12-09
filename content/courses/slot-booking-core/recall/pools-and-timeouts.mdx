@@ -1,0 +1,43 @@
+---
+gist: A pool lends a few connections; Little's law says how many you use; and against a silent network only client-side timeouts fire, so set them to fail fast with a 503 and let the pool recover by itself.
+---
+
+## Remember
+
+- Little's law: connections in use ≈ requests per second × seconds each holds one. 400 req/s at 15 ms uses about 6. At 150 ms it needs 60; a pool of 10 serves about 66 req/s and the rest queue.
+- More connections than the database can run in parallel make it slower, not faster.
+- `statement_timeout` and `lock_timeout` count from when a command arrives at the server. A query cancel crosses the same network. Against a silent network, only the client's socket read timeout and pool wait fire.
+- `statement_timeout` stops slow queries; the socket timeout detects a dead network and must exceed your slowest legitimate statement.
+- Fail fast means a `503` within seconds. The pool replaces broken connections once the network returns, with no restart.
+
+<Java>
+
+- HikariCP defaults: `maximumPoolSize` 10, `connectionTimeout` 30 s, `validationTimeout` 5 s (must be less than `connectionTimeout`).
+- JDBC URL parameters, in seconds: `connectTimeout` (default 10), `socketTimeout` (default 0, forever). `setQueryTimeout` does not fire on a blackholed network.
+- Spring: `spring.datasource.hikari.connection-timeout` and `validation-timeout`, in milliseconds.
+
+</Java>
+
+<Python>
+
+- Django `OPTIONS["pool"]` uses psycopg_pool: `min_size` 4, `timeout` 30 s, one pool per gunicorn worker. Unset, `connect_timeout` is 130 s in psycopg.
+- libpq has no read timeout (`tcp_user_timeout` is Linux-only) and `cancel_safe()` crosses the same network: build the deadline yourself by shutting down a stuck call's socket.
+- The pool's `timeout` does not bound its `check`: test idle connections under a deadline of their own.
+- A failed rollback makes Django reconnect: round-trip deadline plus pool timeout. Cap every wait by one per-request budget.
+
+</Python>
+
+## Interview focus
+
+<Interview>
+- Network cut without resets: `statement_timeout` and query cancels never fire, because the server never sees the query. The socket timeout ends an in-flight query; the pool wait ends a queued one.
+- Is 10 enough? Apply Little's law. `total=10, active=10, idle=0, waiting=37` with low database CPU means the pool is the bottleneck. Find what holds connections (slow queries, lock waits, a remote call inside a transaction) before raising the size.
+- A 1-second pool wait instead of 30: long waits fill every web thread, so endpoints that barely use the database stop answering too.
+</Interview>
+
+## Traps
+
+- Socket timeout left at 0: blackholed requests hang forever while everyone trusts `statement_timeout`.
+- Socket timeout shorter than a report query: the driver cuts it with SQLSTATE `08006`, which looks like a network fault.
+- Short pool wait but default validation: right after an outage, getting a connection fails in about 5 s, not 1.
+- Queries slowing from 10 to 200 ms need twenty times the connections; with long pool waits a slow database becomes an outage.

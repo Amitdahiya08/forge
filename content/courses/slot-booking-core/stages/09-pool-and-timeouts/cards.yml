@@ -1,0 +1,135 @@
+cards:
+  - slug: read-hikari-timeout-counters
+    track: java-spring
+    type: read_output
+    front: >-
+      Your logs fill with `HikariPool-1 - Connection is not available, request timed out after
+      30000ms (total=10, active=10, idle=0, waiting=37)`. The database's CPU is at 15%. What is the
+      bottleneck, and what do you check next?
+    back: >-
+      The pool: all 10 connections are lent out and 37 callers are queued for one. Check what holds
+      connections so long (slow queries, lock waits, or a remote call made inside a transaction)
+      before you raise the pool size.
+
+      Why: active=10, idle=0 means connections are scarce, not that the database is down.
+  - slug: littles-law-pool
+    type: short
+    front: >-
+      A service handles 300 requests a second and each holds a connection for 20 ms. During an
+      incident, queries slow to 200 ms. How many connections are busy before and during, and what
+      happens with a pool of 10?
+    back: >-
+      Before: 300 × 0.02 = 6. During: 300 × 0.2 = 60 needed. Ten connections at 200 ms serve at most
+      50 requests a second, so the rest queue in the pool until its wait timeout.
+
+      Why: connections in use ≈ throughput × time each request holds one (Little's law).
+  - slug: statement-timeout-blackhole
+    track: java-spring
+    type: what_breaks
+    front: >-
+      You set `statement_timeout = 2s` and believe the service can never wait more than 2 seconds on
+      the database. Then the network silently drops every packet. What happens to a request that is
+      mid-query?
+    back: >-
+      It hangs. The query never reaches the server, so statement_timeout never starts, and a JDBC
+      cancel travels over the same dead network. Only a client-side socketTimeout (or a request-level
+      deadline) ends the wait.
+
+      Why: statement_timeout is measured from when the command arrives at the server.
+  - slug: validation-timeout-exceeds-wait
+    track: java-spring
+    type: spot_bug
+    front: |-
+      ```properties
+      spring.datasource.url=jdbc:postgresql://db:5432/app?socketTimeout=3
+      spring.datasource.hikari.connection-timeout=1000
+      ```
+      Just after the database becomes unreachable, with idle connections still in the pool,
+      `getConnection()` takes about 5 seconds to fail, not 1.
+      Why?
+    back: >-
+      Before lending an idle connection Hikari tests it, and that test is bounded by
+      validationTimeout, which defaults to 5000 ms. Set validation-timeout below connection-timeout
+      (for example 500).
+
+      Why: Hikari's README says validationTimeout must be less than connectionTimeout.
+  - slug: socket-timeout-too-short
+    track: java-spring
+    type: what_breaks
+    front: >-
+      To fail fast, someone sets `socketTimeout=2` in the JDBC URL. A nightly report query takes 8
+      seconds. What does the report job see?
+    back: >-
+      After 2 seconds the driver closes the connection mid-query: "An I/O error occurred while sending
+      to the backend", SQLSTATE 08006, caused by a SocketTimeoutException. It looks like a network
+      fault.
+
+      Why: socketTimeout bounds any wait for bytes, so it must exceed the slowest legitimate query.
+  - slug: read-psycopg-pool-timeout
+    track: python-django
+    type: read_output
+    front: >-
+      Your logs fill with `psycopg_pool.PoolTimeout: couldn't get a connection after 30.00 sec`, and
+      `pool.get_stats()` shows `pool_size=10 pool_available=0 requests_waiting=37`. The database's CPU
+      is at 15%. What is the bottleneck, and what do you check next?
+    back: >-
+      The pool: all 10 connections are lent out and 37 callers are queued for one. Check what holds
+      connections so long (slow queries, lock waits, or a remote call made inside a transaction)
+      before you raise max_size.
+
+      Why: pool_available=0 means connections are scarce, not that the database is down.
+  - slug: psycopg-blackhole-timeouts
+    track: python-django
+    type: what_breaks
+    front: >-
+      You set `options='-c statement_timeout=1000'` in the connection string, and a timer calls
+      `conn.cancel_safe(timeout=3)` on any query still running after 2 seconds. The network then
+      silently drops every packet. What happens to a query in flight?
+    back: >-
+      It hangs. The query never reaches the server, so statement_timeout never starts, and
+      cancel_safe opens a second connection over the same dead network: it raises
+      CancellationTimeout after 3 s, and the query is still waiting.
+
+      Why: server-side timeouts count from when the command arrives, and a cancel is a network call too.
+  - slug: libpq-no-read-timeout
+    track: python-django
+    type: short
+    front: >-
+      Which libpq connection setting bounds how long psycopg waits for a reply on an open connection,
+      on macOS? If none, how do you bound it?
+    back: >-
+      None. connect_timeout covers only opening a connection, and tcp_user_timeout works only where
+      the OS supports TCP_USER_TIMEOUT (Linux). Build a deadline: a watchdog that shuts down the
+      socket of a call that has not returned, so the blocked read wakes with "server closed the
+      connection unexpectedly" (an OperationalError).
+
+      Why: libpq waits for the server with no time limit.
+  - slug: pool-check-without-deadline
+    track: python-django
+    type: spot_bug
+    front: |-
+      ```python
+      pool = ConnectionPool(dsn, timeout=1.0, check=ConnectionPool.check_connection)
+      ```
+      Just after the database's network goes silent, with idle connections in the pool, the next
+      `pool.getconn()` does not fail after 1 second. It never returns. Why?
+    back: >-
+      The check runs an (empty) query on the connection before handing it out, and on a silent
+      network that query waits forever, like any other. The pool's timeout bounds waiting for a
+      connection, not the check. Put the check under a short deadline of its own.
+
+      Why: a health check is a round trip, so it needs the same read deadline as a query.
+  - slug: timeouts-add-up-on-rollback
+    track: python-django
+    type: what_breaks
+    front: >-
+      Each round trip has a 2-second deadline and the pool's timeout is 2 seconds. A write inside
+      `transaction.atomic()` meets a hung database. The contract says 503 within 3 seconds. What do
+      you measure, and why?
+    back: >-
+      About 4 seconds. The query is cut at 2 s, the ROLLBACK fails on the dead connection, and Django
+      closes it and reconnects to restore autocommit, which waits up to the pool timeout (2 s) before
+      PoolTimeout. Budget the sum: give the request one deadline (say 2.5 s) and cap every wait by
+      what is left of it.
+
+      Why: one request can pass through several timeouts in a row, and their sum is what the client waits.

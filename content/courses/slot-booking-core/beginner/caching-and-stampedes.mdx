@@ -1,0 +1,36 @@
+## Why this chapter
+
+The slot page asks "how many seats are left?" thousands of times for every booking. Asking the database each time wastes it. Keeping a copy in a fast store helps, until the copy is wrong after a booking, or until every page asks the database at once the moment the copy is cleared.
+
+## What you will build
+
+`GET /slots/{id}` is served from Redis, at `REDIS_URL`, when it can be. After any booking, hold, confirmation or payment outcome, the next read must show the exact `remaining`. Many reads that miss Redis together must reach Postgres only about once. 
+
+## Steps
+
+1. Read the lesson's "The idea" section: the read path, the write path, and why the TTL matters.
+2. Add a Redis client and connect with `REDIS_URL`.
+
+<Java>
+
+Add a Redis client library to `pom.xml`.
+
+</Java>
+
+<Python>
+
+The starter already includes the `redis` package.
+
+</Python>
+
+3. Serve `GET /slots/{id}` from Redis, loading from Postgres on a miss. Run the tests.
+4. If a read after a booking shows an old `remaining`, follow every write that changes seats and check what happens to the cached value after it commits.
+5. Think about how long an entry may live, given that holds expire without any write.
+6. Then follow fifty reads that arrive together when the cache is empty. Count how many reach Postgres, and make that number about one.
+
+## Words you will meet
+
+**Redis**: an in-memory key-value store, used here as the cache.
+**cache hit / miss**: the value was in the cache, or it was not.
+**invalidate**: remove a cached value so the next read loads it fresh.
+**stampede**: many requests missing the cache at once and all going to the database.

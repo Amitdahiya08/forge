@@ -1,0 +1,28 @@
+---
+gist: A lease is a claim that expires on its own. Grant it with a protected write, check `now < expires_at` at decision time, and fence the holder's final write so an expired holder changes nothing.
+---
+
+## Remember
+
+- A lease says "holder owns resource until instant". Granting one is a check-then-write and needs the same protection as booking.
+- Lazy expiry (`expires_at > now` in every query) is exact. A sweeper job keeps tables small and suits work that must happen on expiry. Use lazy for correctness; let the job only tidy up.
+- Use one clock. In Postgres, `now()` returns the transaction's start time; `clock_timestamp()` returns the actual time.
+- Fencing: the final write is conditional on `leased_by = me and lease_expires_at > now`. `UPDATE 0` means abandon the result.
+- Short lease plus renewal recovers quickly from a crash. A long lease is simpler but recovers slowly.
+- `FOR UPDATE SKIP LOCKED` lets workers skip rows another worker is claiming.
+- Seats taken = bookings + unconfirmed, unexpired holds. Confirming an expired hold returns `410 Gone` ("start a new hold"); a second confirm returns `409`.
+
+## Interview focus
+
+<Interview>
+- Lazy expiry or a sweeper: a sweeper alone leaves a seat "sold out" for up to one job interval, or longer if the job falls behind. Combine them.
+- Zombie holder: a GC pause or slow call outlives the lease, and the holder then finishes the job. A fenced final write changes nothing, so there is no duplicate side effect.
+- Expiry race: a confirm at T-1 ms and another customer's booking at T+1 ms must serialise on the same row, for example both lock the slot.
+</Interview>
+
+## Traps
+
+- Correctness that depends on the cleanup job: seats free in steps matching the schedule, or never if the job stopped.
+- Expiry checked with `now()` in a transaction that waited on a lock compares against a time already past.
+- `expires_at` written from application clocks but checked against the database clock: skew becomes a correctness bug.
+- An unlocked confirm (read `confirmedAt == null`, then write): a double-click makes two bookings. Lock the hold, or use `where confirmed_at is null` and check the row count.

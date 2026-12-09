@@ -1,0 +1,34 @@
+---
+gist: The client names each operation with an idempotency key; the server claims the key with a unique insert, stores a fingerprint and the response, and answers every repeat from that record.
+---
+
+## Remember
+
+- Clients retry because of timeouts, lost responses and at-least-once delivery. They cannot tell whether the write happened.
+- One key (a UUID) per user intent, sent on every attempt in an `Idempotency-Key` header.
+- Store the key (unique, scoped to the caller), a request fingerprint, and the status and body to replay. Same key with a different fingerprint gets `422`.
+- Make the insert the check: `insert ... on conflict (key) do nothing returning key`. One insert wins and does the work.
+- Key and work in one transaction: the loser waits for the winner's commit, then replays. If the winner rolls back, the loser takes over.
+- Key committed first, work separately: the loser sees no response yet and answers `409` ("in progress").
+- Store decided outcomes (a `422` for insufficient funds), not requests rejected before work began. Keep keys longer than any client keeps retrying; Stripe prunes after 24 hours.
+
+<Java>
+
+- Separate `@Transactional` calls for claim and work, or `REQUIRES_NEW` on the claim, build the split design. A checked exception does not roll back by default, so the key commits without a response.
+
+</Java>
+
+## Interview focus
+
+<Interview>
+- Two copies 5 ms apart: the unique index lets one insert win. The other waits on the uncommitted row, gets `INSERT 0 0`, compares fingerprints, and replays the same booking id.
+- One transaction or two: one leaves nothing behind after a crash, but duplicates wait. Two answers `409` at once but needs a takeover rule for keys stuck in progress.
+- A `5xx` in a shared transaction rolls back the key, so the retry runs fresh. Stripe instead stores the `500` and tells clients to reconcile.
+</Interview>
+
+## Traps
+
+- Find the key, then insert: both copies find nothing. Without a unique constraint you get two transfers; with one, a 500 instead of a replay.
+- A crash between the split transactions leaves a key that answers `409` forever.
+- Capturing the response in a filter after commit reopens the gap. Store it in the transaction that did the work.
+- Key expiry shorter than offline retry queues causes duplicates hours apart.

@@ -1,0 +1,24 @@
+## Why this chapter
+
+A script can place hundreds of holds a minute. Each hold takes a seat, so a few bot accounts can keep a slot looking sold out while real customers are turned away. This chapter limits how fast one user can place holds, without slowing normal customers.
+
+## What you will build
+
+`POST /slots/{id}/holds` gets a limit per `userId`: a burst of at most 5, then at least one hold every 2 seconds. A request over the limit gets `429` with a `Retry-After` header and takes no seat. The limit lives in Redis and must hold when requests arrive at the same moment.
+
+## Steps
+
+1. Read the lesson's "The idea" section. Pick an algorithm that allows a burst of 5 and then refills steadily.
+2. Write the limiter in front of the hold endpoint, keyed by `userId`, with its state in Redis.
+3. Return `429` with a whole-number `Retry-After` between 1 and 10 that is honest for your algorithm.
+4. Run the tests. The first check sends 12 holds from one user at once. Count how many got through.
+5. If more than 5 got through, look at the gap between reading the user's usage from Redis and writing it back. The lesson's sequence diagram shows the same bug.
+6. Check that a second user is not affected, and that a refused request places no hold.
+
+## Words you will meet
+
+**rate limit**: a cap on how many requests a caller may make in a period of time.
+**burst**: several requests sent together, all at once.
+**429 Too Many Requests**: the HTTP status for "you are over your limit".
+**Retry-After**: a header that tells the client how many seconds to wait before trying again.
+**atomic**: done as one step that nothing else can interrupt halfway.

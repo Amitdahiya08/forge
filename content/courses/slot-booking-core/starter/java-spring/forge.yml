@@ -1,0 +1,7 @@
+course: slot-booking-core
+track: java-spring
+build: ./build.sh        # compiles before each test run; output is shown prefixed [build]
+run: ./run.sh            # starts the service in the foreground
+port: 8080               # the service must listen here (Forge also passes it as PORT)
+health: /healthz         # must return 200 when ready
+debug: false             # true: Forge prints every request and response

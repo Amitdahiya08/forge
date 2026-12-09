@@ -1,0 +1,42 @@
+## Scenario
+
+During last night's deploy, Slot was restarted while customers were paying. This morning finance found three customers who were charged but have no booking, and support found holds stuck in "paying" that will never finish, blocking seats on a sold-out slot. No request will ever come back to fix these: the process that would have finished them is gone. Slot needs a job that compares its own records with the provider's and repairs what crashes leave behind.
+
+## Contract
+
+Everything from the previous stages still holds, plus:
+
+**`POST /admin/reconcile`** runs one reconciliation pass to completion and then returns `200` (any body). Your service should also run a pass on its own at least every 30 seconds.
+
+After a pass, with the provider reachable:
+
+- Every **succeeded, unrefunded charge** at the provider whose `reference` is one of your payments has that payment `SUCCEEDED`, its hold `CONFIRMED`, and exactly one booking.
+- Every succeeded charge whose `reference` is **not** one of your payments has been **refunded**, using the provider's refund endpoint.
+- Every payment that has been `PENDING` for more than **5 seconds** has been resolved: `SUCCEEDED` if the provider holds a succeeded charge for it, otherwise `FAILED`, with its hold back to `HELD` (or `EXPIRED`).
+- Running a pass again changes nothing.
+
+**Provider additions** (at `PAYMENT_PROVIDER_URL`)
+
+- `GET /charges` (no parameters) returns `200` with every charge: `id`, `reference`, `amountCents`, `status`, `refunded`.
+- `POST /charges/{id}/refunds` refunds a succeeded charge and returns `201`. Refunding twice is harmless.
+
+## Not specified
+
+- How you find candidates (scan the provider, scan your own pending payments, or both) and in what order.
+- How the automatic schedule is implemented.
+- Whether a pass reports what it did in its response body.
+
+## Done when
+
+The test runs **2 times**, and every run must pass:
+
+- Your service is killed after the provider charged the card but before it answered. After a restart and a reconcile pass, the hold is `CONFIRMED` with exactly one booking and one succeeded charge.
+- Your service is killed while the provider is failing (no charge made). After a restart and a reconcile pass, the hold is no longer `PAYING`, and no charge exists for it.
+- A charge the provider holds with a `reference` your service never created is refunded by a reconcile pass.
+- A second pass changes nothing.
+
+## Think about
+
+- Your service charges, then saves the payment. It crashes in between. Which records exist, and which does the next pass see?
+- A pass decides a payment is stuck, at the same moment the provider's webhook for it arrives. What stops both from acting?
+- Why 5 seconds before a pending payment counts as stuck?
